@@ -24,14 +24,12 @@ impl SidebarView {
         sidebar: &Sidebar,
         active_file_path: Option<&str>,
         sidebar_width: f32,
-        font_family: &str,
         viewport_height: Pixels,
         theme: &Theme,
         callbacks: SidebarCallbacks,
     ) -> AnyElement {
-        let ui_font = font_family.to_string();
-        // TitleBar (34) + StatusBar (26) + Explorer Header (30) + list padding (8)
-        let avail_h = (f32::from(viewport_height) - 34.0 - 26.0 - 30.0 - 8.0).max(24.0);
+        // TitleBar (32) + StatusBar (24) + Explorer Header (32) + list padding (8)
+        let avail_h = (f32::from(viewport_height) - 32.0 - 24.0 - 32.0 - 8.0).max(24.0);
         let max_visible = (avail_h / 24.0).floor().max(1.0) as usize;
         let max_scroll = sidebar.items.len().saturating_sub(max_visible);
         let scroll_start = sidebar.scroll_offset.min(max_scroll);
@@ -86,7 +84,7 @@ impl SidebarView {
                 div().w(px(11.0)).flex_shrink_0().into_any_element()
             };
 
-            let type_badge: AnyElement = if is_dir {
+            let type_icon: AnyElement = if is_dir {
                 let folder_icon = if is_expanded {
                     IconName::FolderOpen
                 } else {
@@ -98,7 +96,7 @@ impl SidebarView {
                     theme.text_secondary
                 };
                 div()
-                    .w(px(22.0))
+                    .w(px(18.0))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -106,28 +104,24 @@ impl SidebarView {
                     .child(icons::render_icon(folder_icon, px(13.0), folder_color))
                     .into_any_element()
             } else {
-                let (badge_label, badge_color) = icons::file_badge_style(&item.name, theme);
+                let (file_icon, icon_color) = icons::file_icon_style(&item.name, theme);
                 div()
-                    .w(px(22.0))
+                    .w(px(18.0))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.0))
-                    .font_family(ui_font.clone())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(badge_color)
-                    .child(badge_label)
+                    .child(icons::render_icon(file_icon, px(13.0), icon_color))
                     .into_any_element()
             };
 
-            let mut row = div()
+            let row = div()
                 .relative()
                 .h(px(24.0))
                 .pl(px(indent_px))
                 .pr_2()
-                .mx_1()
-                .rounded_xs()
+                .mx_1p5()
+                .rounded_sm()
                 .flex()
                 .items_center()
                 .gap_1()
@@ -157,22 +151,9 @@ impl SidebarView {
                 .text_xs()
                 .children(guides);
 
-            if is_active_file {
-                row = row.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(4.0))
-                        .bottom(px(4.0))
-                        .w(px(2.0))
-                        .rounded_r_xs()
-                        .bg(theme.accent),
-                );
-            }
-
             let item_div = row
                 .child(leading_chevron)
-                .child(type_badge)
+                .child(type_icon)
                 .child(
                     div()
                         .flex_1()
@@ -307,7 +288,7 @@ impl SidebarView {
         let on_open_folder = callbacks.on_open_folder;
 
         let header = div()
-            .h(px(30.0))
+            .h(px(32.0))
             .px_3()
             .border_b_1()
             .border_color(theme.border_subtle)
@@ -319,18 +300,18 @@ impl SidebarView {
                     .text_size(px(11.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_muted)
-                    .child("EXPLORER"),
+                    .child("PROJECT"),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_0p5()
                     .child(
                         div()
                             .w(px(22.0))
                             .h(px(22.0))
-                            .rounded_xs()
+                            .rounded_sm()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -350,7 +331,7 @@ impl SidebarView {
                         div()
                             .w(px(22.0))
                             .h(px(22.0))
-                            .rounded_xs()
+                            .rounded_sm()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -370,7 +351,7 @@ impl SidebarView {
                         div()
                             .w(px(22.0))
                             .h(px(22.0))
-                            .rounded_xs()
+                            .rounded_sm()
                             .flex()
                             .items_center()
                             .justify_center()
@@ -392,6 +373,7 @@ impl SidebarView {
         div()
             .w(px(sidebar_width))
             .h_full()
+            .flex_shrink_0()
             .bg(theme.bg_surface)
             .flex()
             .flex_col()

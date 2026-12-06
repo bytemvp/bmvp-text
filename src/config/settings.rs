@@ -3,6 +3,13 @@ use crate::ui::theme::ThemeMode;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TerminalDockPosition {
+    #[default]
+    Bottom,
+    Right,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EditorSettings {
@@ -20,6 +27,9 @@ pub struct EditorSettings {
     // 面板尺寸设置 (支持鼠标拖拽改变并持久化)
     pub sidebar_width: f32,
     pub terminal_height: f32,
+    pub terminal_width: f32,
+    pub terminal_dock_position: TerminalDockPosition,
+    pub markdown_split_ratio: f32,
 }
 
 impl Default for EditorSettings {
@@ -44,6 +54,9 @@ impl Default for EditorSettings {
 
             sidebar_width: 230.0,
             terminal_height: 240.0,
+            terminal_width: 420.0,
+            terminal_dock_position: TerminalDockPosition::Bottom,
+            markdown_split_ratio: 0.5,
         }
     }
 }
@@ -63,6 +76,7 @@ impl EditorSettings {
     #[cfg(target_os = "windows")]
     pub const AVAILABLE_FONTS: &'static [&'static str] = &[
         "Consolas",
+        "Cascadia Mono",
         "Cascadia Code",
         "Fira Code",
         "JetBrains Mono",
@@ -109,7 +123,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            theme_mode: ThemeMode::ZedLight,
+            theme_mode: ThemeMode::ZedDark,
             editor: EditorSettings::default(),
         }
     }
@@ -239,6 +253,9 @@ mod tests {
                 terminal_font_size: 14.0,
                 sidebar_width: 230.0,
                 terminal_height: 240.0,
+                terminal_width: 420.0,
+                terminal_dock_position: TerminalDockPosition::Bottom,
+                markdown_split_ratio: 0.5,
             },
         };
 
@@ -311,7 +328,7 @@ mod tests {
     #[test]
     fn test_settings_full_backward_compatibility() {
         let empty: AppConfig = serde_json::from_str("{}").expect("empty object fallback");
-        assert_eq!(empty.theme_mode, ThemeMode::ZedLight);
+        assert_eq!(empty.theme_mode, ThemeMode::ZedDark);
         assert_eq!(empty.editor, EditorSettings::default());
 
         let theme_only: AppConfig =
@@ -322,7 +339,7 @@ mod tests {
         let partial_editor: AppConfig =
             serde_json::from_str(r#"{"editor":{"tab_size":2,"show_line_numbers":false}}"#)
                 .expect("partial editor fallback");
-        assert_eq!(partial_editor.theme_mode, ThemeMode::ZedLight);
+        assert_eq!(partial_editor.theme_mode, ThemeMode::ZedDark);
         assert_eq!(partial_editor.editor.tab_size, 2);
         assert!(!partial_editor.editor.show_line_numbers);
         assert_eq!(
@@ -331,6 +348,12 @@ mod tests {
         );
         assert_eq!(partial_editor.editor.sidebar_width, 230.0);
         assert_eq!(partial_editor.editor.terminal_height, 240.0);
+        assert_eq!(partial_editor.editor.terminal_width, 420.0);
+        assert_eq!(
+            partial_editor.editor.terminal_dock_position,
+            TerminalDockPosition::Bottom
+        );
+        assert_eq!(partial_editor.editor.markdown_split_ratio, 0.5);
     }
 
     #[test]

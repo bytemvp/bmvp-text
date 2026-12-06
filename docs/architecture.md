@@ -22,6 +22,8 @@
 | `serde` / `serde_json` | `1.0` | 主题与编辑器配置的 JSON 序列化与反序列化 |
 | `raw-window-handle` | `0.6` | 获取底层窗口句柄以实现 Windows 原生窗口拖拽与控制 |
 | `regex` | `1` | 查找与替换中的正则表达式匹配支持 |
+| `alacritty_terminal` | `0.26` | Zed 同源跨平台 ConPTY/Unix PTY 与 VT/ANSI 终端状态机内核 |
+| `pulldown-cmark` | `0.12` | 纯 Rust GFM Markdown 解析器（支持表格、删除线、任务列表） |
 
 ### 1.3 架构约束与非目标
 - **轻量与秒开优先**：保持直接依赖精简，避免引入重量级运行时、内置浏览器内核或复杂的插件沙箱。
@@ -73,20 +75,24 @@ flowchart TD
 | `src/core/sidebar.rs` | 核心引擎 | 项目目录树 `Sidebar`、`FileNode`，支持增量 `toggle_expand`、`.gitignore` 过滤与滚动夹紧 |
 | `src/core/git.rs` | 核心引擎 | 向上遍历 `.git/HEAD`（含 worktree gitfile 与 detached HEAD）检测当前分支 |
 | `src/core/logging.rs` | 核心引擎 | 零依赖轻量结构化日志工具（`LogLevel`、`format_log_line`、`info`/`warn`/`error`） |
-| `src/terminal/session.rs` | 终端引擎 | `SystemTerminal`、`TerminalNotifier` 跨线程事件唤醒、`ShellKind`、PATH 可执行文件探测、`AnsiLineCache` 与后台清理 |
-| `src/terminal/ansi.rs` | 终端引擎 | ANSI SGR 16/256/TrueColor + 粗体/斜体/下划线/反显解析、`strip_ansi` 单遍剥离、OEM/Base64 解码 |
-| `src/config/settings.rs` | 配置层 | `AppConfig` 与 `EditorSettings`（结构体级 `#[serde(default)]`、Windows/macOS/Linux 配置目录与默认字体/Shell、`save_to_path`） |
-| `src/platform/window_controls.rs` | 平台边界 | Win32 / macOS / Linux 原生窗口控制、macOS 交通灯间距与 `PRIMARY_MODIFIER_LABEL` 封装 |
+| `src/core/markdown.rs` | 核心引擎 | GFM Markdown 解析器（`parse_markdown`）与按 `(tab_id, revision)` 缓存的 `MarkdownCache` |
+| `src/terminal/session.rs` | 终端引擎 | 基于 `alacritty_terminal` 0.26 的真实 PTY `SystemTerminal`、选区提取与 `TerminalNotifier` 事件唤醒 |
+| `src/terminal/input.rs` | 终端引擎 | GPUI 按键与 Bracketed Paste 编码为标准 VT/xterm 控制序列（支持 Application Cursor 与功能键） |
+| `src/terminal/ansi.rs` | 终端引擎 | ANSI SGR 辅助解析与剥离工具 |
+| `src/config/settings.rs` | 配置层 | `AppConfig` 与 `EditorSettings`（默认 `ZedDark` 主题、`markdown_split_ratio` 与向后兼容反序列化） |
+| `src/platform/window_controls.rs` | 平台边界 | Win32 / macOS / Linux 原生窗口控制、三端 `UI_FONT_FAMILY` 与外部安全 URL 浏览器拉起 |
 | `src/ui/mod.rs` | UI 基础 | UI 子模块声明与共享回调别名（`UiAction` / `UiAction1` / `UiAction2` / `UiMouseAction`） |
-| `src/ui/theme.rs` | UI 主题 | 四套 `ThemeMode`（`ZedLight`/`ZedDark`/`OneDark`/`Nord`）、语义化表面/遮罩/滚动条令牌与 `SyntaxColors` 色板 |
-| `src/ui/icons.rs` | UI 图标 | 零外部依赖的内嵌单色矢量 SVG 图标集（`EmbeddedAssets` 实现 `gpui::AssetSource`）与语义化文件类型徽章 |
-| `src/ui/scrollbar.rs` | UI 基础 | 极简垂直滚动条滑块计算与绘制组件（供编辑器、侧边栏与终端输出复用） |
-| `src/ui/editor_view.rs` | 根视图层 | `EditorView` 状态字段、初始化、回调组装与 `Render` 布局调度 |
-| `src/ui/editor_commands.rs` | 根视图层 | 标签页生命周期、未保存退出保护、文件对话框、查找替换、剪贴板与异步文件查找命令 |
-| `src/ui/editor_input.rs` | 根视图层 | 鼠标拖拽选区/缩放、7 级键盘路由与 `EntityInputHandler` IME 输入法对接 |
+| `src/ui/theme.rs` | UI 主题 | 四套 `ThemeMode`（`ZedDark`/`ZedLight`/`OneDark`/`Nord`）、`SyntaxColors` 与终端 16 色 `TerminalColors` 色板 |
+| `src/ui/icons.rs` | UI 图标 | 零外部依赖的内嵌单色矢量 SVG 图标集（`EmbeddedAssets` 实现 `gpui::AssetSource`）与语义化文件类型图标映射 |
+| `src/ui/scrollbar.rs` | UI 基础 | 极简垂直滚动条滑块计算与绘制组件（供编辑器、侧边栏与 Markdown 预览复用） |
+| `src/ui/editor_view.rs` | 根视图层 | `EditorView` 状态字段、初始化、回调组装、Markdown 分栏调度与 `Render` 布局 |
+| `src/ui/editor_commands.rs` | 根视图层 | 标签页生命周期、未保存退出保护、Markdown 模式切换、终端最大化与异步文件查找命令 |
+| `src/ui/editor_input.rs` | 根视图层 | 鼠标选区/分栏与面板拖拽、键盘路由（含 PTY 原始按键直通）与 `EntityInputHandler` IME 对接 |
 | `src/ui/code_canvas.rs` | UI 组件 | GPUI 自定义 `Element` `CodeCanvas` 与 `CodeLayoutState`，结合 `HighlightCache` 绘制代码行与选区/光标 |
-| `src/ui/title_bar.rs` / `tab_bar.rs` / `breadcrumb.rs` | UI 组件 | 顶部通栏标题栏（含项目/分支/居中快速搜索胶囊）、Zed 无缝标签页栏与文件路径面包屑栏（纯回调解耦） |
-| `src/ui/sidebar_view.rs` / `terminal_dock.rs` / `status_bar.rs` | UI 组件 | 侧边栏资源管理器（含当前文件高亮与缩进引导线）、多标签终端停靠栏、底部通栏状态栏（纯回调解耦） |
+| `src/ui/markdown_preview.rs` | UI 组件 | 纯原生 GPUI GFM 渲染器（标题、表格、任务列表、代码高亮块、链接跳转与按比例滚动同步） |
+| `src/ui/terminal_canvas.rs` | UI 组件 | GPUI 自定义 `Element` `TerminalCanvas`，按 `alacritty_terminal::Term` 网格渲染 16/256/RGB 色彩、选区与光标 |
+| `src/ui/title_bar.rs` / `tab_bar.rs` / `breadcrumb.rs` | UI 组件 | 32px 极简顶栏、无缝标签栏（右侧集成 Markdown 三态/查找/行号工具栏）与 22px 无边框面包屑 |
+| `src/ui/sidebar_view.rs` / `terminal_dock.rs` / `status_bar.rs` | UI 组件 | 侧边栏资源管理器（SVG 文件图标）、支持底部/右侧停靠切换与最大化的多标签终端 Dock、24px 底部状态栏 |
 | `src/ui/find_replace.rs` / `file_finder.rs` / `settings_modal.rs` / `confirm_modal.rs` | UI 浮层 | 查找替换条、后台异步扫描+模糊打分排序 `FileFinder`、分组卡片设置弹窗与未保存确认弹窗（纯回调解耦） |
 | `.github/workflows/` | CI/CD | `ci.yml`（三端 check/test/clippy/fmt）与 `release.yml`（tag 正式发布与 `main` `dev-latest` 预发布） |
 | `scripts/` 与 `package/windows/` | 打包脚本 | `package-windows.ps1` / `package-macos.sh` / `package-linux.sh` 与 Inno Setup 安装包配置 |
@@ -142,15 +148,15 @@ flowchart LR
 ### 4.3 UI 布局与渲染管线（`src/ui/`）
 - **顶层视觉结构（Zed 原生工作区骨架）**：
   - 根容器为纵向 `flex_col`，自上而下分为三段：
-    1. **顶部通栏 `TitleBar`**（`title_bar.rs`，34px）：左侧为侧边栏开关、项目选择器与 Git 分支胶囊；中间为拖拽区域与居中快速搜索胶囊（`Ctrl/Cmd+P`）；右侧为设置入口与 SVG 窗口控制按钮（macOS 保留左侧交通灯安全边距）。
+    1. **顶部通栏 `TitleBar`**（`title_bar.rs`，32px）：左侧为项目选择器与 Git 分支标识；中间为纯拖拽区域；右侧为 Quick Open 搜索、设置图标与窗口控制按钮（macOS 保留左侧交通灯安全边距）。
     2. **中间工作区（`flex_1` 水平 `flex_row`）**：
-       - 左侧为可折叠的 `SidebarView`（`EXPLORER` 表头、单箭头文件夹与语义色文件类型徽章、层级缩进引导线、当前激活文件高亮及垂直滚动条）与 2px 宽 `cursor_col_resize` 拖拽分隔条。
+       - 左侧为全高 `SidebarView`（32px `PROJECT` 表头、矢量 SVG 文件图标、层级缩进引导线与当前激活文件高亮）与 1px `cursor_col_resize` 拖拽分隔条。
        - 右侧主工作区纵向堆叠：
-         1. `TabBar`（`tab_bar.rs`，34px）：顶部 2px 强调条与底部无缝衔接的 Zed 风格标签页，支持中键关闭与溢出保护。
-         2. `BreadcrumbBar`（`breadcrumb.rs`，26px）：分层路径面包屑与文件内查找/行号开关。
-         3. `EditorPane`（`flex_1`）：动态位数宽度的行号栏（当前行联动高亮，可选）+ `CodeCanvas`（`code_canvas.rs`）+ 右侧极简可点击垂直滚动条；右上角绝对定位叠加 `FindState`（`find_replace.rs`）查找替换浮层。
-         4. `TerminalResizer` 与 `TerminalDock`（`terminal_dock.rs`）：支持多终端 Tab、运行态指示、`AnsiLineCache` 着色、垂直滚动条、`Ctrl+Shift+C` 复制最近输出及 `Shift + 滚轮` 横向滚动。
-    3. **底部通栏 `StatusBar`**（`status_bar.rs`，26px）：左侧为侧边栏/终端 Dock 开关、修改态提示与状态 Toast；右侧为行列号/选区字数、语言、缩进空格数、编码与行尾序列。
+         1. `TabBar`（`tab_bar.rs`，32px）：与编辑区无缝衔接的 Zed 风格标签页（SVG 文件图标、hover 显隐关闭按钮与脏点切换），右侧集成 Markdown 三态视图切换（源码 / 分栏 / 预览）、查找与行号开关。
+         2. `BreadcrumbBar`（`breadcrumb.rs`，22px）：无底边轻量化相对路径面包屑。
+         3. `EditorPane`（`flex_1`）：支持纯代码区（`CodeCanvas`）、左右分栏实时 Markdown 预览（带可拖拽比例分隔线与比例联动滚动）及纯预览模式（`MarkdownPreview`）。
+         4. `TerminalResizer` 与 `TerminalDock`（`terminal_dock.rs` + `terminal_canvas.rs`）：真实 PTY + `alacritty_terminal` 网格终端，支持 6px 拖拽热区自由调整尺寸、底部/右侧停靠位置一键切换、多终端 Tab、最大化展开/还原、鼠标单元格拖选与右键复制粘贴。
+    3. **底部通栏 `StatusBar`**（`status_bar.rs`，24px）：左下角统一收纳侧边栏/终端 Dock 开关、修改态提示与状态 Toast；右侧为行列号/选区字数、语言、缩进空格数、编码与行尾序列。
   - 最外层通过 `modal_overlay` / `confirm_overlay` 条件叠加异步扫描的 `FileFinder`（`file_finder.rs`）、分组卡片布局与色块预览的 `SettingsModal`（`settings_modal.rs`）或 `ConfirmModal`（`confirm_modal.rs`）。
 - **原生窗口控制（`src/platform/window_controls.rs`）**：Windows 下通过 `raw-window-handle` 提取 `HWND`，调用 `user32` 的 `ShowWindowAsync`、`IsZoomed`、`ReleaseCapture`、`SendMessageW(..., WM_NCLBUTTONDOWN, HTCAPTION, ...)` 实现平滑无边框拖拽与最大化；非 Windows 平台回退至 GPUI 内置窗口方法。
 
@@ -174,30 +180,28 @@ flowchart TD
     F5 -->|"未匹配"| H6["6. 编辑器正文命令/导航按键; 普通字符放行至 EntityInputHandler (支持 IME)"]
 ```
 
-### 4.5 内嵌系统终端与事件驱动通知（`src/terminal/`）
-`SystemTerminal` 通过标准输入/输出/错误管道驱动常驻 Shell 子进程（`pwsh`、`powershell`、`cmd`、`bash`、`zsh`、`fish`），并采用 `TerminalNotifier` 异步事件唤醒替代固定定时轮询：
+### 4.5 内嵌真实 PTY 终端与 `alacritty_terminal` 网格引擎（`src/terminal/`）
+`SystemTerminal` 基于 Zed 同源的 `alacritty_terminal`（Windows ConPTY / Unix PTY）驱动真实交互式 Shell（`pwsh`、`powershell`、`cmd`、`bash`、`zsh`、`fish`），由 `EventLoop` 与 `Term<TermEventProxy>` 维护单元格网格、选区与滚动缓冲，并采用 `TerminalNotifier` 异步事件唤醒替代固定定时轮询：
 
 ```mermaid
 sequenceDiagram
-    participant UI as EditorView (UI线程)
-    participant Term as SystemTerminal
-    participant Reader as "stdout/stderr Reader线程"
-    participant Shell as "Shell子进程 (pwsh/cmd/bash/zsh/fish)"
+    participant UI as EditorView / TerminalCanvas
+    participant Term as SystemTerminal (alacritty_terminal::Term)
+    participant Loop as "EventLoop 后台线程"
+    participant PTY as "ConPTY / Unix PTY Shell"
 
-    UI->>Term: new() / send_input(cmd)
-    Term->>Shell: quote_path_for_shell 转义路径并写入命令 + 哨兵指令
-    UI->>UI: spawn 异步等待任务 (terminal_notifier.wait())
-    Shell-->>Reader: 输出字节流 (管道)
-    Reader->>Reader: decode_oem() -> strip_ansi() -> 识别哨兵前缀
-    Reader->>Term: mpsc::Sender 发送 TermEvent
-    Reader->>UI: TerminalNotifier::notify() 精确唤醒 UI 任务
-    UI->>Term: 在异步任务中 poll_output() 消费通道并触发 cx.notify()
-    UI->>Term: render 时读取 spans_for_line() 命中 AnsiLineCache
+    UI->>Term: new() / write_bytes(encode_key_event)
+    Term->>Loop: EventLoopSender::send(Msg::Input / Resize / Shutdown)
+    Loop->>PTY: 写入原始按键/VT序列/IME文本
+    PTY-->>Loop: 输出原生 ANSI / VT 字节流
+    Loop->>Term: parser.advance(&mut Term) + Event::PtyWrite 应答查询
+    Loop->>UI: Event::Wakeup -> TerminalNotifier::notify()
+    UI->>Term: poll_output() 刷新并绘制 renderable_content() 网格
 ```
 
-- **哨兵协议与路径安全**：每次命令后附加输出 `__BMVP_DONE__<当前工作目录>__`，PowerShell 额外附加 Base64 编码的原生 `prompt()` 输出 `__BMVP_PROMPT__<base64>__`；工作目录切换通过 `quote_path_for_shell` 针对不同 Shell 安全转义。
-- **编码与渲染**：`ansi.rs` 提供 `decode_oem`、单遍 `strip_ansi` 与 `parse_ansi_spans`（支持 SGR 16 色/256 色/TrueColor 及粗体 SGR 1/斜体 SGR 3/下划线 SGR 4/反显 SGR 7），并由 `SystemTerminal::spans_for_line` 缓存结果；`input_buffer` 使用字节偏移原地 `String::insert`/`remove`。
-- **生命周期与非阻塞退出**：启动探测使用纯内存 `find_executable_in_path` 扫描 `PATH`；`Drop` 与 `kill_session` 将进程树结束与 `wait()` 下沉到后台线程，不阻塞 UI 主线程。
+- **全按键直通与查询应答**：`TermEventProxy` 将 `Event::PtyWrite` 直接反馈给 `EventLoopSender`（保障 PSReadLine `\x1b[6n` 等状态查询即时响应），`terminal/input.rs` 将方向键（支持 `APP_CURSOR`）、`Tab` 补全、`Escape`、`Ctrl+A..Z`、`Alt+Key`、`F1..F12` 与 Bracketed Paste 序列直通 PTY。
+- **网格渲染、自由缩放与停靠切换**：`TerminalCanvas` 自动测量等宽字体单元格尺寸并同步 `Msg::Resize`，支持 ANSI 16/256/TrueColor、多种光标形态、双/三击选词选行、`Ctrl+Shift+C`/`Ctrl+Shift+V`（macOS 支持 `Cmd+C`/`Cmd+V`）与右键复制粘贴，并支持底部与右侧停靠自由切换与 6px 热区拖拽拉伸。
+- **生命周期与非阻塞退出**：启动探测使用纯内存 `find_executable_in_path` 扫描 `PATH`；`Drop` 与 `kill_session` 通过 `Msg::Shutdown` 非阻塞结束事件循环与子进程。
 
 ### 4.6 配置与主题系统（`src/config/settings.rs`、`src/ui/theme.rs`）
 - **配置持久化**：`AppConfig` 与 `EditorSettings` 均启用结构体级 `#[serde(default)]`，缺省字段与旧版配置均可无损兼容升级；`resolve_config_path_for` 按操作系统分别解析至 Windows（`%APPDATA%\bmvp-text\settings.json` / `%USERPROFILE%\.bmvp-text\settings.json`）、macOS（`~/Library/Application Support/bmvp-text/settings.json`）与 Linux（`$XDG_CONFIG_HOME/bmvp-text/settings.json` / `~/.config/bmvp-text/settings.json`），并通过临时文件原子替换写盘与显式错误返回。
@@ -232,27 +236,31 @@ src/
 │   ├── syntax.rs              # 无状态词法扫描器与按行 HighlightCache 缓存
 │   ├── sidebar.rs             # 项目目录树增量展开/折叠模型与 .gitignore 过滤
 │   ├── git.rs                 # .git/HEAD（含 worktree 与 detached HEAD）分支探测
+│   ├── markdown.rs            # GFM Markdown 解析器与 MarkdownCache
 │   └── logging.rs             # 轻量结构化日志输出（info / warn / error）
 ├── terminal/
 │   ├── mod.rs
-│   ├── session.rs             # SystemTerminal 会话、TerminalNotifier 事件唤醒、AnsiLineCache、三端外部终端
-│   └── ansi.rs                # ANSI SGR（含 1/3/4/7 样式）解析、strip_ansi 与 OEM/Base64 解码
+│   ├── session.rs             # 基于 portable-pty + vt100 的真实 PTY 会话与事件唤醒
+│   ├── input.rs               # 按键与 Bracketed Paste 编码为 VT/xterm 序列
+│   └── ansi.rs                # ANSI SGR 辅助解析与剥离工具
 ├── config/
 │   ├── mod.rs
 │   └── settings.rs            # 配置读写与 #[serde(default)] 向后兼容反序列化
 ├── platform/
 │   ├── mod.rs
-│   └── window_controls.rs     # Win32 / 非 Windows 原生窗口控制封装
+│   └── window_controls.rs     # Win32 / 非 Windows 原生窗口控制、UI_FONT_FAMILY 与安全外部 URL 跳转
 └── ui/
     ├── mod.rs                 # UI 子模块与共享回调类型别名（UiAction* / UiMouseAction）
     ├── editor_view.rs         # EditorView 状态字段、初始化、回调组装与 Render 布局
-    ├── editor_commands.rs     # 标签页、文件对话框、查找替换与剪贴板命令
-    ├── editor_input.rs        # 鼠标选区/拖拽、7 级键盘路由与 EntityInputHandler IME
+    ├── editor_commands.rs     # 标签页、文件对话框、Markdown 模式切换、查找替换与剪贴板命令
+    ├── editor_input.rs        # 鼠标选区/分栏拖拽、键盘路由（含 PTY 直通）与 IME
     ├── code_canvas.rs         # GPUI 自定义画布（精确命中、光标、选区与 HighlightCache 绘制）
-    ├── title_bar.rs           # 顶部栏与窗口控制条
-    ├── tab_bar.rs             # 多标签页切换栏
-    ├── breadcrumb.rs          # 工作区相对路径面包屑
-    ├── terminal_dock.rs       # 底部多终端停靠栏（支持 Shift+滚轮横向滚动与 Ctrl+Shift+C）
+    ├── markdown_preview.rs    # 纯原生 GPUI Markdown 预览（三态模式、GFM 渲染与滚动联动）
+    ├── terminal_canvas.rs     # GPUI 自定义终端网格画布（vt100::Screen、16/256/RGB、选区与光标）
+    ├── title_bar.rs           # 32px 极简顶部栏与窗口控制条
+    ├── tab_bar.rs             # 32px 无缝标签页栏与右侧工具栏
+    ├── breadcrumb.rs          # 22px 无边框相对路径面包屑
+    ├── terminal_dock.rs       # 底部多终端停靠栏（支持最大化展开/还原、选区与右键复制粘贴）
     ├── sidebar_view.rs        # 项目树侧边栏视图
     ├── file_finder.rs         # 快速文件查找弹窗（后台异步扫描 + fuzzy_score 排序）
     ├── find_replace.rs        # 查找替换浮层

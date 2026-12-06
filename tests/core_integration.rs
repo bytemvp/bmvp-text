@@ -1,10 +1,14 @@
+use alacritty_terminal::index::{Column, Line, Side};
+use alacritty_terminal::selection::SelectionType;
 use bmvp_text::config::settings::AppConfig;
 use bmvp_text::core::buffer::{Position, SearchOptions, TextBuffer};
 use bmvp_text::core::git::detect_git_branch;
 use bmvp_text::core::logging::{self, LogLevel};
+use bmvp_text::core::markdown::{MarkdownCache, MdBlock};
 use bmvp_text::core::sidebar::Sidebar;
 use bmvp_text::core::syntax::{HighlightCache, TokenType, token_color};
 use bmvp_text::terminal::ansi::{parse_ansi_spans, strip_ansi};
+use bmvp_text::terminal::input::{encode_key_event, encode_paste};
 use bmvp_text::terminal::session::{
     ShellKind, SystemTerminal, TerminalNotifier, quote_path_for_shell,
 };
@@ -177,19 +181,24 @@ fn test_terminal_ansi_styles_offline_session_quoting_and_notifier() {
     assert!(quote_path_for_shell(ShellKind::Zsh, nasty_path).contains("'\\''"));
     assert!(quote_path_for_shell(ShellKind::Fish, nasty_path).contains("'\\''"));
 
-    // 离线终端会话（不拉起任何真实子进程）+ 行级 ANSI 缓存 + 事件唤醒器
+    // 离线 alacritty_terminal PTY 终端会话（不拉起真实子进程）+ 选区提取 + 事件唤醒器
     let mut term = SystemTerminal::new_offline(1, "pwsh 1", PathBuf::from("."), ShellKind::Pwsh);
-    term.insert_str("echo 世界");
-    term.send_input("\x1b[32mhello 世界\x1b[0m");
-    term.output_lines
-        .push("\x1b[32mhello 世界\x1b[0m".to_string());
-    let line_idx = term.output_lines.len() - 1;
-    let cached_1 = term.spans_for_line(line_idx, false);
-    let cached_2 = term.spans_for_line(line_idx, false);
-    assert_eq!(cached_1, cached_2);
-    assert_eq!(cached_1[0].text, "hello 世界");
+    term.process_bytes(b"\x1b[32mhello\x1b[0m world\r\nsecond");
+    assert_eq!(term.term().lock().grid()[Line(0)][Column(0)].c, 'h');
+    term.start_selection(0, 0, Side::Left, SelectionType::Simple);
+    term.update_selection(0, 4, Side::Right);
+    assert_eq!(term.selected_text().as_deref(), Some("hello"));
     term.clear();
-    assert!(term.output_lines.is_empty());
+    assert!(term.selected_text().is_none());
+
+    assert_eq!(
+        encode_key_event("up", false, false, false, true),
+        Some(b"\x1bOA".to_vec())
+    );
+    assert_eq!(
+        encode_paste("echo ok\n", true),
+        b"\x1b[200~echo ok\r\x1b[201~".to_vec()
+    );
 
     let notifier = TerminalNotifier::new();
     notifier.notify();
@@ -197,6 +206,19 @@ fn test_terminal_ansi_styles_offline_session_quoting_and_notifier() {
     let mut cx = std::task::Context::from_waker(waker);
     let mut fut = std::pin::pin!(notifier.wait());
     assert!(fut.as_mut().poll(&mut cx).is_ready());
+}
+
+#[test]
+fn test_markdown_gfm_parsing_and_cache_integration() {
+    let mut md_buf = TextBuffer::new_with_path(Path::new("README.md"));
+    md_buf.insert("# Heading\n\n- [x] Task\n\n| A | B |\n| - | - |\n| 1 | 2 |\n");
+    assert!(md_buf.is_markdown());
+
+    let mut cache = MarkdownCache::new();
+    let blocks = cache.get_or_parse(md_buf.id(), md_buf.revision(), &md_buf.full_text());
+    assert!(matches!(blocks[0], MdBlock::Heading { level: 1, .. }));
+    assert!(matches!(blocks[1], MdBlock::List { .. }));
+    assert!(matches!(blocks[2], MdBlock::Table { .. }));
 }
 
 #[test]

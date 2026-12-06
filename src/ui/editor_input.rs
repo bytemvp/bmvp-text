@@ -1,5 +1,6 @@
+use crate::config::settings::TerminalDockPosition;
 use crate::platform::window_controls;
-use crate::terminal::ansi::strip_ansi;
+use crate::terminal::input::{encode_key_event, encode_paste};
 use crate::ui::editor_view::EditorView;
 use crate::ui::find_replace::FindField;
 use gpui::*;
@@ -31,23 +32,85 @@ impl EditorView {
             }
             return;
         }
+        if self.is_selecting_terminal {
+            if let Some((row, col, side)) = self.terminal_layout.hit_test(event.position)
+                && let Some(term) = self.current_terminal_mut()
+            {
+                term.update_selection(row, col, side);
+                cx.notify();
+            }
+            return;
+        }
+        if self.resizing_markdown_split {
+            let x: f32 = event.position.x.into();
+            let win_w: f32 = window.viewport_size().width.into();
+            let left_offset = if self.show_sidebar {
+                self.sidebar_width + 6.0
+            } else {
+                0.0
+            };
+            let right_offset = if self.show_terminal
+                && !self.terminals.is_empty()
+                && !self.terminal_maximized
+                && self.terminal_dock_position == TerminalDockPosition::Right
+            {
+                self.terminal_width + 6.0
+            } else {
+                0.0
+            };
+            let editor_w = (win_w - left_offset - right_offset).max(200.0);
+            let ratio = ((x - left_offset) / editor_w).clamp(0.2, 0.8);
+            if (self.markdown_split_ratio - ratio).abs() > 0.004 {
+                self.markdown_split_ratio = ratio;
+                cx.notify();
+            }
+            return;
+        }
         if self.resizing_sidebar {
             let x: f32 = event.position.x.into();
             let win_w: f32 = window.viewport_size().width.into();
-            let max_w = (win_w - 200.0).max(180.0);
+            let right_reserve = if self.show_terminal
+                && !self.terminals.is_empty()
+                && !self.terminal_maximized
+                && self.terminal_dock_position == TerminalDockPosition::Right
+            {
+                self.terminal_width + 200.0
+            } else {
+                200.0
+            };
+            let max_w = (win_w - right_reserve).max(180.0);
             let new_w = x.clamp(140.0, max_w);
             if (self.sidebar_width - new_w).abs() > 0.5 {
                 self.sidebar_width = new_w;
                 cx.notify();
             }
         } else if self.resizing_terminal {
-            let y: f32 = event.position.y.into();
-            let win_h: f32 = window.viewport_size().height.into();
-            let max_h = (win_h - 120.0).max(100.0);
-            let new_h = (win_h - 26.0 - y).clamp(80.0, max_h);
-            if (self.terminal_height - new_h).abs() > 0.5 {
-                self.terminal_height = new_h;
-                cx.notify();
+            match self.terminal_dock_position {
+                TerminalDockPosition::Bottom => {
+                    let y: f32 = event.position.y.into();
+                    let win_h: f32 = window.viewport_size().height.into();
+                    let max_h = (win_h - 90.0).max(120.0);
+                    let new_h = (win_h - 24.0 - y).clamp(80.0, max_h);
+                    if (self.terminal_height - new_h).abs() > 0.5 {
+                        self.terminal_height = new_h;
+                        cx.notify();
+                    }
+                }
+                TerminalDockPosition::Right => {
+                    let x: f32 = event.position.x.into();
+                    let win_w: f32 = window.viewport_size().width.into();
+                    let left_reserve = if self.show_sidebar {
+                        self.sidebar_width + 6.0
+                    } else {
+                        0.0
+                    };
+                    let max_w = (win_w - left_reserve - 180.0).max(220.0);
+                    let new_w = (win_w - x).clamp(200.0, max_w);
+                    if (self.terminal_width - new_w).abs() > 0.5 {
+                        self.terminal_width = new_w;
+                        cx.notify();
+                    }
+                }
             }
         }
     }
@@ -61,9 +124,11 @@ impl EditorView {
         if event.button == MouseButton::Left {
             self.pending_window_drag = None;
             self.is_selecting_text = false;
-            if self.resizing_sidebar || self.resizing_terminal {
+            self.is_selecting_terminal = false;
+            if self.resizing_sidebar || self.resizing_terminal || self.resizing_markdown_split {
                 self.resizing_sidebar = false;
                 self.resizing_terminal = false;
+                self.resizing_markdown_split = false;
                 self.save_config();
                 cx.notify();
             }
@@ -257,21 +322,25 @@ impl EditorView {
             }
         }
 
-        // 4. 终端获得焦点时的输入与交互
+        // 4. 终端获得焦点时的直通 PTY 输入与 Zed 风格 Dock 快捷键
         if self.show_terminal && self.terminal_focused {
             if is_ctrl {
                 match key {
                     "`" | "~" => {
-                        self.toggle_terminal(cx);
+                        if is_shift {
+                            self.new_terminal_tab(cx);
+                        } else {
+                            self.toggle_terminal(cx);
+                        }
                         cx.stop_propagation();
                         return;
                     }
-                    "t" | "T" => {
+                    "t" | "T" if is_shift => {
                         self.new_terminal_tab(cx);
                         cx.stop_propagation();
                         return;
                     }
-                    "w" | "W" => {
+                    "w" | "W" if is_shift => {
                         let cur = self.active_terminal;
                         self.close_terminal_tab(cur, cx);
                         cx.stop_propagation();
@@ -293,180 +362,86 @@ impl EditorView {
                         cx.notify();
                         return;
                     }
-                    "c" | "C" if is_shift => {
-                        if let Some(term) = self.current_terminal() {
-                            let content = if !term.input_buffer.is_empty() {
-                                term.input_buffer.clone()
-                            } else {
-                                term.lines()
-                                    .iter()
-                                    .rev()
-                                    .take(20)
-                                    .collect::<Vec<_>>()
-                                    .into_iter()
-                                    .rev()
-                                    .map(|l| strip_ansi(l))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            };
-                            cx.write_to_clipboard(ClipboardItem::new_string(content));
-                            self.status_message = Some(("Copied terminal text".to_string(), false));
+                    "c" | "C" if is_shift || event.keystroke.modifiers.platform => {
+                        if let Some(term) = self.current_terminal_mut()
+                            && let Some(text) = term.selected_text()
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            term.clear_selection();
+                            self.status_message =
+                                Some(("Copied terminal selection".to_string(), false));
                             cx.notify();
                         }
                         cx.stop_propagation();
                         return;
                     }
-                    "c" | "C" => {
-                        if let Some(term) = self.current_terminal_mut() {
-                            term.interrupt();
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "l" | "L" => {
-                        if let Some(term) = self.current_terminal_mut() {
-                            term.clear();
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "u" | "U" => {
-                        if let Some(term) = self.current_terminal_mut() {
-                            term.clear_input_line();
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "a" | "A" => {
-                        if let Some(term) = self.current_terminal_mut() {
-                            term.move_cursor_home();
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "e" | "E" => {
-                        if let Some(term) = self.current_terminal_mut() {
-                            term.move_cursor_end();
-                            cx.notify();
-                        }
-                        cx.stop_propagation();
-                        return;
-                    }
-                    "v" | "V" => {
+                    "v" | "V" if is_shift || event.keystroke.modifiers.platform => {
                         if let Some(item) = cx.read_from_clipboard()
                             && let Some(text) = item.text()
+                            && let Some(term) = self.current_terminal_mut()
                         {
-                            let clean = text.replace("\r\n", " ").replace('\n', " ");
-                            if let Some(term) = self.current_terminal_mut() {
-                                term.insert_str(&clean);
-                                cx.notify();
-                            }
+                            let bracketed = term.bracketed_paste();
+                            let bytes = encode_paste(&text, bracketed);
+                            term.write_bytes(&bytes);
+                            cx.notify();
                         }
                         cx.stop_propagation();
-                        return;
-                    }
-                    _ => {}
-                }
-            } else if let Some(term) = self.current_terminal_mut() {
-                match key {
-                    "enter" => {
-                        let cmd = term.input_buffer.clone();
-                        term.input_buffer.clear();
-                        term.cursor_pos = 0;
-                        if cmd.trim().eq_ignore_ascii_case("exit") {
-                            let cur = self.active_terminal;
-                            self.close_terminal_tab(cur, cx);
-                            cx.stop_propagation();
-                            return;
-                        }
-                        term.send_input(&cmd);
-                        self.ensure_terminal_listener(cx);
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "backspace" => {
-                        term.delete_backspace();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "delete" => {
-                        term.delete_forward();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "left" => {
-                        term.move_cursor_left();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "right" => {
-                        term.move_cursor_right();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "home" => {
-                        term.move_cursor_home();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "end" => {
-                        term.move_cursor_end();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "tab" => {
-                        term.auto_complete();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "up" => {
-                        term.history_prev();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "down" => {
-                        term.history_next();
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "pageup" => {
-                        term.scroll_up(15);
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "pagedown" => {
-                        term.scroll_down(15);
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    "escape" => {
-                        self.terminal_focused = false;
-                        cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    _ if !is_alt => {
                         return;
                     }
                     _ => {}
                 }
             }
+
+            if is_shift && matches!(key, "pageup" | "pagedown") {
+                if let Some(term) = self.current_terminal_mut() {
+                    if key == "pageup" {
+                        term.scroll_up(15);
+                    } else {
+                        term.scroll_down(15);
+                    }
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+
+            if is_shift && key == "insert" {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                    && let Some(term) = self.current_terminal_mut()
+                {
+                    let bracketed = term.bracketed_paste();
+                    let bytes = encode_paste(&text, bracketed);
+                    term.write_bytes(&bytes);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
+
+            if let Some(term) = self.current_terminal_mut() {
+                let app_cursor = term.application_cursor();
+                if let Some(seq) = encode_key_event(
+                    key,
+                    event.keystroke.modifiers.control,
+                    is_alt,
+                    is_shift,
+                    app_cursor,
+                ) {
+                    term.write_bytes(&seq);
+                    self.ensure_terminal_listener(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+            }
+
+            if !is_ctrl && !is_alt {
+                // 普通可打印字符交由 EntityInputHandler::replace_text_in_range 处理以兼容 IME
+                return;
+            }
+            cx.stop_propagation();
+            return;
         }
 
         // 5. 全局核心快捷键处理 (Ctrl + ...)
@@ -488,7 +463,11 @@ impl EditorView {
                     return;
                 }
                 "`" | "~" => {
-                    self.toggle_terminal(cx);
+                    if is_shift {
+                        self.new_terminal_tab(cx);
+                    } else {
+                        self.toggle_terminal(cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -561,7 +540,11 @@ impl EditorView {
                     return;
                 }
                 "v" | "V" => {
-                    self.paste_clipboard(cx);
+                    if is_shift && self.current_buffer().is_some_and(|b| b.is_markdown()) {
+                        self.toggle_markdown_split(cx);
+                    } else {
+                        self.paste_clipboard(cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -801,7 +784,9 @@ impl EntityInputHandler for EditorView {
         }
         if self.show_terminal && self.terminal_focused {
             if let Some(term) = self.current_terminal_mut() {
-                term.insert_str(text);
+                let bytes = encode_paste(text, false);
+                term.write_bytes(&bytes);
+                self.ensure_terminal_listener(cx);
                 cx.notify();
             }
             return;

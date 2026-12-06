@@ -1,29 +1,104 @@
 use crate::StartupArgs;
-use crate::config::settings::{AppConfig, EditorSettings};
+use crate::config::settings::{AppConfig, EditorSettings, TerminalDockPosition};
 use crate::core::buffer::{Position, TextBuffer};
 use crate::core::git::detect_git_branch;
+use crate::core::markdown::MarkdownCache;
 use crate::core::sidebar::Sidebar;
 use crate::core::syntax::HighlightCache;
 use crate::platform::window_controls;
+use crate::terminal::input::encode_paste;
 use crate::terminal::session::{SystemTerminal, TerminalNotifier};
-use crate::ui::breadcrumb::{BreadcrumbBar, BreadcrumbCallbacks};
+use crate::ui::breadcrumb::BreadcrumbBar;
 use crate::ui::code_canvas::{CodeCanvas, CodeLayoutState};
 use crate::ui::confirm_modal::{ConfirmModal, PendingClose};
 use crate::ui::file_finder::{FileFinder, FileFinderCallbacks};
 use crate::ui::find_replace::{FindReplaceCallbacks, FindState};
+use crate::ui::markdown_preview::{MarkdownPreview, MarkdownPreviewCallbacks, MarkdownViewMode};
 use crate::ui::scrollbar;
 use crate::ui::settings_modal::{FontDropdownTarget, SettingsModal, SettingsModalCallbacks};
 use crate::ui::sidebar_view::{SidebarCallbacks, SidebarView};
 use crate::ui::status_bar::{StatusBar, StatusBarCallbacks};
 use crate::ui::tab_bar::{TabBar, TabBarCallbacks, TabInfo};
+use crate::ui::terminal_canvas::TerminalLayoutState;
 use crate::ui::terminal_dock::{TerminalDock, TerminalDockCallbacks};
 use crate::ui::theme::Theme;
 use crate::ui::title_bar::{TitleBar, TitleBarCallbacks};
+use alacritty_terminal::selection::SelectionType;
 use gpui::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+
+/// 当 CodeCanvas 与 TerminalCanvas 均未注册文本输入处理器时（如 Markdown 纯预览模式），
+/// 为 FileFinder / Settings / Find 等浮层保底注册 EntityInputHandler。
+struct FallbackInputElement {
+    editor: Entity<EditorView>,
+}
+
+impl IntoElement for FallbackInputElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for FallbackInputElement {
+    type RequestLayoutState = ();
+    type PrepaintState = FocusHandle;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = px(0.0).into();
+        style.size.height = px(0.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.editor.read(cx).focus_handle.clone()
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        focus_handle: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.handle_input(
+            focus_handle,
+            ElementInputHandler::new(bounds, self.editor.clone()),
+            cx,
+        );
+    }
+}
 
 pub struct EditorView {
     pub tabs: Vec<TextBuffer>,
@@ -36,7 +111,9 @@ pub struct EditorView {
     pub active_terminal: usize,
     pub next_terminal_id: usize,
     pub terminal_focused: bool,
-    pub terminal_scroll_left: f32,
+    pub terminal_maximized: bool,
+    pub terminal_layout: TerminalLayoutState,
+    pub(super) is_selecting_terminal: bool,
     pub file_finder: FileFinder,
     pub find_state: FindState,
     pub find_focused: bool,
@@ -45,6 +122,11 @@ pub struct EditorView {
     pub focus_handle: FocusHandle,
     pub code_layout: CodeLayoutState,
     pub highlight_cache: RefCell<HighlightCache>,
+    pub markdown_cache: RefCell<MarkdownCache>,
+    pub markdown_modes: HashMap<usize, MarkdownViewMode>,
+    pub markdown_scroll_offsets: HashMap<usize, f32>,
+    pub markdown_split_ratio: f32,
+    pub resizing_markdown_split: bool,
     pub ime_marked_range: Option<Range<usize>>,
     pub(super) is_selecting_text: bool,
     pub git_branch: Option<String>,
@@ -53,6 +135,8 @@ pub struct EditorView {
     // 面板尺寸与拖拽状态
     pub sidebar_width: f32,
     pub terminal_height: f32,
+    pub terminal_width: f32,
+    pub terminal_dock_position: TerminalDockPosition,
     pub resizing_sidebar: bool,
     pub resizing_terminal: bool,
     pub(super) pending_window_drag: Option<Point<Pixels>>,
@@ -83,19 +167,20 @@ fn main() {{
 }}
 
 // Shortcuts:
-//   {m}+P       : File Finder / Quick Open
-//   {m}+F / H   : Find / Replace in File
-//   {m}+`       : Toggle Terminal Dock
-//   {m}+,       : Preferences (Themes, Fonts, Shell)
-//   {m}+B       : Toggle Project Explorer
-//   {m}+O / S   : Open / Save File
-//   {m}+N / W   : New / Close Tab
-//   {m}+Z / Y   : Undo / Redo
+//   {m}+P         : File Finder / Quick Open
+//   {m}+F / H     : Find / Replace in File
+//   {m}+Shift+V   : Toggle Markdown Split Preview
+//   {m}+`         : Toggle Terminal Dock
+//   {m}+,         : Preferences (Themes, Fonts, Shell)
+//   {m}+B         : Toggle Project Explorer
+//   {m}+O / S     : Open / Save File
+//   {m}+N / W     : New / Close Tab
+//   {m}+Z / Y     : Undo / Redo
 //   {m}+C / X / V : Clipboard Copy, Cut, Paste
-//   {m}+A       : Select All
-//   {m}+D       : Duplicate Line
-//   {m}+/       : Toggle Comment
-//   {m}+Q       : Quit Application
+//   {m}+A         : Select All
+//   {m}+D         : Duplicate Line
+//   {m}+/         : Toggle Comment
+//   {m}+Q         : Quit Application
 "#,
             m = mod_key
         );
@@ -135,7 +220,9 @@ fn main() {{
             active_terminal: 0,
             next_terminal_id: 1,
             terminal_focused: false,
-            terminal_scroll_left: 0.0,
+            terminal_maximized: false,
+            terminal_layout: TerminalLayoutState::default(),
+            is_selecting_terminal: false,
             file_finder: FileFinder::new(),
             find_state: FindState::new(),
             find_focused: false,
@@ -144,12 +231,19 @@ fn main() {{
             focus_handle: cx.focus_handle(),
             code_layout: CodeLayoutState::default(),
             highlight_cache: RefCell::new(HighlightCache::new()),
+            markdown_cache: RefCell::new(MarkdownCache::new()),
+            markdown_modes: HashMap::new(),
+            markdown_scroll_offsets: HashMap::new(),
+            markdown_split_ratio: config.editor.markdown_split_ratio.clamp(0.2, 0.8),
+            resizing_markdown_split: false,
             ime_marked_range: None,
             is_selecting_text: false,
             git_branch,
             status_message,
             sidebar_width: config.editor.sidebar_width,
             terminal_height: config.editor.terminal_height,
+            terminal_width: config.editor.terminal_width,
+            terminal_dock_position: config.editor.terminal_dock_position,
             resizing_sidebar: false,
             resizing_terminal: false,
             pending_window_drag: None,
@@ -195,7 +289,7 @@ fn main() {{
         })
     }
 
-    fn render_editor_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_code_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let line_height =
             px((self.settings.font_size * self.settings.line_height_factor).max(14.0));
@@ -308,11 +402,11 @@ fn main() {{
                 } else {
                     0.0
                 };
-                (win_h - 120.0 - term_h).max(40.0)
+                (win_h - 110.0 - term_h).max(40.0)
             });
 
         let on_scrollbar_click: crate::ui::UiMouseAction =
-            Rc::new(cx.listener(move |this, event: &MouseDownEvent, _win, cx| {
+            Rc::new(cx.listener(move |this, event: &MouseDownEvent, win, cx| {
                 if let Some(bounds) = this.code_layout.text_bounds {
                     let track_h = f32::from(bounds.size.height).max(1.0);
                     let ratio = ((f32::from(event.position.y) - f32::from(bounds.top())) / track_h)
@@ -322,6 +416,7 @@ fn main() {{
                     if let Some(buf) = this.current_buffer_mut() {
                         buf.set_scroll_top(target);
                     }
+                    this.sync_markdown_preview_scroll(Some(win));
                     cx.notify();
                 }
             }));
@@ -394,11 +489,13 @@ fn main() {{
 
         div()
             .flex_1()
+            .min_w_0()
+            .min_h_0()
             .relative()
             .flex()
             .bg(theme.bg_editor)
             .overflow_hidden()
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _win, cx| {
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, win, cx| {
                 let (delta_x, delta_y) = match event.delta {
                     ScrollDelta::Pixels(p) => (f32::from(p.x), (p.y / px(20.0)) as i32),
                     ScrollDelta::Lines(l) => (l.x * 24.0, l.y as i32),
@@ -424,12 +521,14 @@ fn main() {{
                         }
                     }
                 }
+                this.sync_markdown_preview_scroll(Some(win));
                 cx.notify();
             }))
             .children(gutter_div)
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .cursor_text()
                     .on_mouse_down(
@@ -465,6 +564,125 @@ fn main() {{
             .children(find_overlay)
             .into_any_element()
     }
+
+    fn render_markdown_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(buf) = self.current_buffer() else {
+            return div().flex_1().bg(self.theme.bg_editor).into_any_element();
+        };
+        let tab_id = buf.id();
+        let rev = buf.revision();
+        let text = buf.full_text();
+        let scroll_offset = self
+            .markdown_scroll_offsets
+            .get(&tab_id)
+            .copied()
+            .unwrap_or(0.0);
+        let vp_h = self.markdown_viewport_height(Some(window));
+        let mut cache = self.markdown_cache.borrow_mut();
+        let blocks = cache.get_or_parse(tab_id, rev, &text);
+        let est_h = MarkdownPreview::estimate_content_height(blocks, self.settings.font_size);
+        let max_scroll = (est_h - vp_h).max(0.0);
+
+        MarkdownPreview::render(
+            blocks,
+            scroll_offset,
+            vp_h,
+            &self.settings.font_family,
+            self.settings.font_size,
+            &self.theme,
+            MarkdownPreviewCallbacks {
+                on_open_link: Self::cb1(cx, |this, url: String, _win, cx| {
+                    if let Err(err) = window_controls::open_url_in_browser(&url) {
+                        this.set_error_message(err);
+                        cx.notify();
+                    }
+                }),
+                on_scroll_wheel: Self::cb1(cx, move |this, delta_px: f32, _win, cx| {
+                    let cur = this
+                        .markdown_scroll_offsets
+                        .get(&tab_id)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let next = (cur + delta_px).clamp(0.0, max_scroll);
+                    this.markdown_scroll_offsets.insert(tab_id, next);
+                    cx.notify();
+                }),
+            },
+        )
+    }
+
+    fn render_editor_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let md_mode = self.current_markdown_mode();
+        match md_mode {
+            MarkdownViewMode::Source => self.render_code_pane(window, cx),
+            MarkdownViewMode::Preview => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .overflow_hidden()
+                .child(self.render_markdown_pane(window, cx))
+                .into_any_element(),
+            MarkdownViewMode::Split => {
+                let is_resizing = self.resizing_markdown_split;
+                let ratio = self.markdown_split_ratio.clamp(0.2, 0.8);
+                let win_w = f32::from(window.viewport_size().width);
+                let sidebar_w = if self.show_sidebar {
+                    self.sidebar_width + 6.0
+                } else {
+                    0.0
+                };
+                let right_term_w = if self.show_terminal
+                    && !self.terminals.is_empty()
+                    && !self.terminal_maximized
+                    && self.terminal_dock_position == TerminalDockPosition::Right
+                {
+                    self.terminal_width + 6.0
+                } else {
+                    0.0
+                };
+                let avail_w = (win_w - sidebar_w - right_term_w - 6.0).max(200.0);
+                let left_w = (avail_w * ratio).round();
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w(px(left_w))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .child(self.render_code_pane(window, cx)),
+                    )
+                    .child(render_vertical_resizer(
+                        "md-split-resizer",
+                        is_resizing,
+                        self.theme.border_subtle,
+                        self.theme.accent,
+                        cx.listener(|this, event: &MouseDownEvent, _win, cx| {
+                            cx.stop_propagation();
+                            if event.click_count >= 2 {
+                                this.markdown_split_ratio = 0.5;
+                                this.resizing_markdown_split = false;
+                                this.save_config();
+                            } else {
+                                this.resizing_markdown_split = true;
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.render_markdown_pane(window, cx))
+                    .into_any_element()
+            }
+        }
+    }
 }
 
 impl Render for EditorView {
@@ -479,14 +697,15 @@ impl Render for EditorView {
             .unwrap_or_else(|| "Open Recent Project".into());
 
         let theme = &self.theme;
-
         let active_file_path = self.current_buffer().and_then(|b| b.file_path());
+        let is_markdown = self.current_buffer().is_some_and(|b| b.is_markdown());
+        let markdown_mode = self.current_markdown_mode();
+
         let sidebar_element = if self.show_sidebar {
             Some(SidebarView::render(
                 &self.sidebar,
                 active_file_path,
                 self.sidebar_width,
-                &self.settings.font_family,
                 window.viewport_size().height,
                 theme,
                 SidebarCallbacks {
@@ -524,33 +743,23 @@ impl Render for EditorView {
         };
 
         let sidebar_resizer = if self.show_sidebar {
-            let is_resizing = self.resizing_sidebar;
-            Some(
-                div()
-                    .w(px(2.0))
-                    .h_full()
-                    .cursor_col_resize()
-                    .bg(if is_resizing {
-                        theme.accent
+            Some(render_vertical_resizer(
+                "sidebar-resizer",
+                self.resizing_sidebar,
+                theme.border_subtle,
+                theme.accent,
+                cx.listener(|this, event: &MouseDownEvent, _win, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        this.sidebar_width = 230.0;
+                        this.resizing_sidebar = false;
+                        this.save_config();
                     } else {
-                        theme.border_subtle
-                    })
-                    .hover(|s| s.bg(theme.accent))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _win, cx| {
-                            if event.click_count == 2 {
-                                this.sidebar_width = 230.0;
-                                this.resizing_sidebar = false;
-                                this.save_config();
-                            } else {
-                                this.resizing_sidebar = true;
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element(),
-            )
+                        this.resizing_sidebar = true;
+                    }
+                    cx.notify();
+                }),
+            ))
         } else {
             None
         };
@@ -559,14 +768,9 @@ impl Render for EditorView {
             &project_name,
             self.git_branch.as_deref(),
             is_maximized,
-            self.show_sidebar,
             self.show_settings,
             theme,
             TitleBarCallbacks {
-                on_toggle_sidebar: Rc::new(cx.listener(|this, _, _win, cx| {
-                    this.show_sidebar = !this.show_sidebar;
-                    cx.notify();
-                })),
                 on_open_folder: Rc::new(cx.listener(|this, _, _win, cx| {
                     this.open_folder_dialog(cx);
                 })),
@@ -607,6 +811,10 @@ impl Render for EditorView {
         let tab_bar = TabBar::render(
             &tab_infos,
             self.active_tab,
+            is_markdown,
+            markdown_mode,
+            self.find_state.is_open,
+            self.settings.show_line_numbers,
             theme,
             TabBarCallbacks {
                 on_prev_tab: Self::cb0(cx, |this, _win, cx| {
@@ -634,19 +842,9 @@ impl Render for EditorView {
                 on_new_tab: Self::cb0(cx, |this, _win, cx| {
                     this.new_tab(cx);
                 }),
-            },
-        );
-
-        let path_display = BreadcrumbBar::format_path(
-            self.current_buffer().and_then(|b| b.file_path()),
-            self.sidebar.root_path.as_deref(),
-        );
-        let breadcrumb_bar = BreadcrumbBar::render(
-            path_display,
-            self.find_state.is_open,
-            self.settings.show_line_numbers,
-            theme,
-            BreadcrumbCallbacks {
+                on_set_markdown_mode: Self::cb1(cx, |this, mode, _win, cx| {
+                    this.set_markdown_mode(mode, cx);
+                }),
                 on_open_find: Self::cb0(cx, |this, _win, cx| {
                     this.open_find_bar(cx);
                 }),
@@ -658,65 +856,87 @@ impl Render for EditorView {
             },
         );
 
-        let editor_pane = self.render_editor_pane(window, cx);
+        let path_display = BreadcrumbBar::format_path(
+            self.current_buffer().and_then(|b| b.file_path()),
+            self.sidebar.root_path.as_deref(),
+        );
+        let breadcrumb_bar = BreadcrumbBar::render(path_display, theme);
 
-        let terminal_resizer = if self.show_terminal {
-            let is_resizing = self.resizing_terminal;
-            Some(
-                div()
-                    .h(px(2.0))
-                    .w_full()
-                    .cursor_row_resize()
-                    .bg(if is_resizing {
-                        theme.accent
-                    } else {
-                        theme.border_subtle
-                    })
-                    .hover(|s| s.bg(theme.accent))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _win, cx| {
-                            if event.click_count == 2 {
-                                this.terminal_height = 240.0;
-                                this.resizing_terminal = false;
-                                this.save_config();
-                            } else {
-                                this.resizing_terminal = true;
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element(),
-            )
+        let dock_pos = self.terminal_dock_position;
+        let term_visible = self.show_terminal && !self.terminals.is_empty();
+        let term_maximized = term_visible && self.terminal_maximized;
+
+        let editor_pane = if term_maximized {
+            None
+        } else {
+            Some(self.render_editor_pane(window, cx))
+        };
+
+        let terminal_resizer = if term_visible && !term_maximized {
+            let on_down = cx.listener(move |this, event: &MouseDownEvent, _win, cx| {
+                cx.stop_propagation();
+                if event.click_count >= 2 {
+                    match this.terminal_dock_position {
+                        TerminalDockPosition::Bottom => this.terminal_height = 240.0,
+                        TerminalDockPosition::Right => this.terminal_width = 420.0,
+                    }
+                    this.resizing_terminal = false;
+                    this.save_config();
+                } else {
+                    this.resizing_terminal = true;
+                }
+                cx.notify();
+            });
+            Some(match dock_pos {
+                TerminalDockPosition::Bottom => render_horizontal_resizer(
+                    "terminal-resizer-h",
+                    self.resizing_terminal,
+                    theme.border_subtle,
+                    theme.accent,
+                    on_down,
+                ),
+                TerminalDockPosition::Right => render_vertical_resizer(
+                    "terminal-resizer-v",
+                    self.resizing_terminal,
+                    theme.border_subtle,
+                    theme.accent,
+                    on_down,
+                ),
+            })
         } else {
             None
         };
 
-        let bottom_terminal = if self.show_terminal && !self.terminals.is_empty() {
+        let bottom_terminal = if term_visible {
             Some(TerminalDock::render(
+                cx.entity(),
                 &self.terminals,
                 self.active_terminal,
                 self.terminal_height,
-                self.terminal_scroll_left,
-                self.terminal_focused,
-                &self.settings,
+                self.terminal_width,
+                dock_pos,
+                term_maximized,
                 theme,
                 TerminalDockCallbacks {
-                    on_focus: Self::cb0(cx, |this, _win, cx| {
+                    on_focus: Self::cb0(cx, |this, win, cx| {
                         this.terminal_focused = true;
+                        this.find_focused = false;
+                        this.focus_handle.focus(win);
                         cx.notify();
                     }),
-                    on_select_tab: Self::cb1(cx, |this, idx, _win, cx| {
+                    on_select_tab: Self::cb1(cx, |this, idx, win, cx| {
                         this.active_terminal = idx;
                         this.terminal_focused = true;
-                        this.terminal_scroll_left = 0.0;
+                        this.find_focused = false;
+                        this.focus_handle.focus(win);
                         cx.notify();
                     }),
                     on_close_tab: Self::cb1(cx, |this, idx, _win, cx| {
                         this.close_terminal_tab(idx, cx);
                     }),
-                    on_new_tab: Self::cb0(cx, |this, _win, cx| {
+                    on_new_tab: Self::cb0(cx, |this, win, cx| {
                         this.new_terminal_tab(cx);
+                        this.focus_handle.focus(win);
                     }),
                     on_interrupt: Self::cb0(cx, |this, _win, cx| {
                         if let Some(t) = this.current_terminal_mut() {
@@ -730,8 +950,10 @@ impl Render for EditorView {
                         }
                         cx.notify();
                     }),
-                    on_restart: Self::cb0(cx, |this, _win, cx| {
-                        this.restart_terminal();
+                    on_restart: Self::cb0(cx, |this, win, cx| {
+                        this.restart_terminal(cx);
+                        this.terminal_focused = true;
+                        this.focus_handle.focus(win);
                         cx.notify();
                     }),
                     on_open_external: Self::cb0(cx, |this, _win, cx| {
@@ -749,17 +971,21 @@ impl Render for EditorView {
                         if let Some(t) = this.current_terminal_mut() {
                             t.clear();
                         }
-                        this.terminal_scroll_left = 0.0;
                         cx.notify();
+                    }),
+                    on_toggle_dock_position: Self::cb0(cx, |this, win, cx| {
+                        this.toggle_terminal_dock_position(cx);
+                        this.focus_handle.focus(win);
+                    }),
+                    on_toggle_maximize: Self::cb0(cx, |this, win, cx| {
+                        this.toggle_terminal_maximize(cx);
+                        this.focus_handle.focus(win);
                     }),
                     on_close_dock: Self::cb0(cx, |this, _win, cx| {
                         this.close_terminal_dock(cx);
                     }),
-                    on_scroll_wheel: Self::cb2(cx, |this, delta_y, shift, _win, cx| {
-                        if shift {
-                            this.terminal_scroll_left =
-                                (this.terminal_scroll_left - (delta_y as f32) * 24.0).max(0.0);
-                        } else if let Some(t) = this.current_terminal_mut() {
+                    on_scroll_wheel: Self::cb1(cx, |this, delta_y, _win, cx| {
+                        if let Some(t) = this.current_terminal_mut() {
                             if delta_y < 0 {
                                 t.scroll_up(3);
                             } else if delta_y > 0 {
@@ -768,6 +994,65 @@ impl Render for EditorView {
                         }
                         cx.notify();
                     }),
+                    on_mouse_down_body: Rc::new(cx.listener(
+                        |this, event: &MouseDownEvent, win, cx| {
+                            this.terminal_focused = true;
+                            this.find_focused = false;
+                            this.focus_handle.focus(win);
+                            if let Some((row, col, side)) =
+                                this.terminal_layout.hit_test(event.position)
+                            {
+                                if event.click_count >= 3 {
+                                    this.is_selecting_terminal = false;
+                                    if let Some(t) = this.current_terminal_mut() {
+                                        t.start_selection(row, col, side, SelectionType::Lines);
+                                    }
+                                } else if event.click_count == 2 {
+                                    this.is_selecting_terminal = false;
+                                    if let Some(t) = this.current_terminal_mut() {
+                                        t.start_selection(row, col, side, SelectionType::Semantic);
+                                    }
+                                } else {
+                                    this.is_selecting_terminal = true;
+                                    if let Some(t) = this.current_terminal_mut() {
+                                        t.start_selection(row, col, side, SelectionType::Simple);
+                                    }
+                                }
+                            } else if let Some(t) = this.current_terminal_mut() {
+                                t.clear_selection();
+                            }
+                            cx.notify();
+                        },
+                    )),
+                    on_right_click_body: Rc::new(cx.listener(
+                        |this, _event: &MouseDownEvent, win, cx| {
+                            this.terminal_focused = true;
+                            this.focus_handle.focus(win);
+                            let copied = if let Some(t) = this.current_terminal_mut() {
+                                if let Some(sel) = t.selected_text() {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                                    t.clear_selection();
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if copied {
+                                this.status_message =
+                                    Some(("Copied terminal selection".to_string(), false));
+                            } else if let Some(item) = cx.read_from_clipboard()
+                                && let Some(text) = item.text()
+                                && let Some(t) = this.current_terminal_mut()
+                            {
+                                let bracketed = t.bracketed_paste();
+                                let bytes = encode_paste(&text, bracketed);
+                                t.write_bytes(&bytes);
+                            }
+                            cx.notify();
+                        },
+                    )),
                 },
             ))
         } else {
@@ -869,7 +1154,7 @@ impl Render for EditorView {
                     }),
                     on_select_shell: Self::cb1(cx, |this, shell: String, _win, cx| {
                         this.settings.terminal_shell = shell;
-                        this.restart_terminal();
+                        this.restart_terminal(cx);
                         this.save_config();
                         cx.notify();
                     }),
@@ -960,6 +1245,17 @@ impl Render for EditorView {
             )
         });
 
+        let has_code_canvas = !term_maximized && markdown_mode != MarkdownViewMode::Preview;
+        let has_terminal_input = term_visible
+            && self.terminal_focused
+            && !self.file_finder.is_open
+            && !self.show_settings
+            && !self.has_pending_close();
+        let fallback_input =
+            (!has_code_canvas && !has_terminal_input).then(|| FallbackInputElement {
+                editor: cx.entity(),
+            });
+
         let mut root = div()
             .key_context("Editor")
             .track_focus(&self.focus_handle)
@@ -968,16 +1264,65 @@ impl Render for EditorView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .size_full()
             .bg(self.theme.bg_app)
-            .font_family(".SystemUIFont")
+            .font_family(window_controls::UI_FONT_FAMILY)
             .text_size(px(self.settings.font_size))
             .flex()
             .flex_col();
 
-        if self.resizing_sidebar {
+        if self.resizing_sidebar
+            || self.resizing_markdown_split
+            || (self.resizing_terminal && dock_pos == TerminalDockPosition::Right)
+        {
             root = root.cursor_col_resize();
         } else if self.resizing_terminal {
             root = root.cursor_row_resize();
         }
+
+        let main_area = if term_maximized {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .children(bottom_terminal)
+        } else if dock_pos == TerminalDockPosition::Right && term_visible {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(tab_bar)
+                        .child(breadcrumb_bar)
+                        .children(editor_pane),
+                )
+                .children(terminal_resizer)
+                .children(bottom_terminal)
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(tab_bar)
+                .child(breadcrumb_bar)
+                .children(editor_pane)
+                .children(terminal_resizer)
+                .children(bottom_terminal)
+        };
 
         root.child(top_title_bar)
             .child(
@@ -990,22 +1335,10 @@ impl Render for EditorView {
                     .overflow_hidden()
                     .children(sidebar_element)
                     .children(sidebar_resizer)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .overflow_hidden()
-                            .child(tab_bar)
-                            .child(breadcrumb_bar)
-                            .child(editor_pane)
-                            .children(terminal_resizer)
-                            .children(bottom_terminal),
-                    ),
+                    .child(main_area),
             )
             .child(status_bar)
+            .children(fallback_input)
             .children(modal_overlay)
             .children(confirm_overlay)
     }
@@ -1016,6 +1349,70 @@ pub fn compute_gutter_width(total_lines: usize, font_size: f32) -> f32 {
     ((digits as f32) * (font_size * 0.62) + 24.0)
         .ceil()
         .max(48.0)
+}
+
+fn render_vertical_resizer(
+    group_name: &'static str,
+    is_resizing: bool,
+    line_color: Hsla,
+    accent_color: Hsla,
+    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut line = div()
+        .h_full()
+        .w(if is_resizing { px(2.0) } else { px(1.0) })
+        .bg(if is_resizing {
+            accent_color
+        } else {
+            line_color
+        });
+    if !is_resizing {
+        line = line.group_hover(group_name, |s| s.w(px(2.0)).bg(accent_color));
+    }
+
+    div()
+        .group(group_name)
+        .w(px(6.0))
+        .h_full()
+        .flex_shrink_0()
+        .cursor_col_resize()
+        .flex()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, on_mouse_down)
+        .child(line)
+        .into_any_element()
+}
+
+fn render_horizontal_resizer(
+    group_name: &'static str,
+    is_resizing: bool,
+    line_color: Hsla,
+    accent_color: Hsla,
+    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut line = div()
+        .w_full()
+        .h(if is_resizing { px(2.0) } else { px(1.0) })
+        .bg(if is_resizing {
+            accent_color
+        } else {
+            line_color
+        });
+    if !is_resizing {
+        line = line.group_hover(group_name, |s| s.h(px(2.0)).bg(accent_color));
+    }
+
+    div()
+        .group(group_name)
+        .h(px(6.0))
+        .w_full()
+        .flex_shrink_0()
+        .cursor_row_resize()
+        .flex()
+        .items_center()
+        .on_mouse_down(MouseButton::Left, on_mouse_down)
+        .child(line)
+        .into_any_element()
 }
 
 #[cfg(test)]

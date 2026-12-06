@@ -1,10 +1,11 @@
-use crate::config::settings::{AppConfig, EditorSettings};
+use crate::config::settings::{AppConfig, EditorSettings, TerminalDockPosition};
 use crate::core::buffer::TextBuffer;
 use crate::core::git::detect_git_branch;
 use crate::terminal::session::{SystemTerminal, resolve_available_shell};
 use crate::ui::confirm_modal::PendingClose;
 use crate::ui::editor_view::EditorView;
 use crate::ui::file_finder::FileFinder;
+use crate::ui::markdown_preview::{MarkdownPreview, MarkdownViewMode};
 use crate::ui::theme::{Theme, ThemeMode};
 use gpui::*;
 use std::ops::Range;
@@ -38,8 +39,11 @@ impl EditorView {
         }
         if let Some(win) = window {
             let win_h = f32::from(win.viewport_size().height);
-            let term_h = if self.show_terminal && !self.terminals.is_empty() {
-                self.terminal_height + 2.0
+            let term_h = if self.show_terminal
+                && !self.terminals.is_empty()
+                && self.terminal_dock_position == TerminalDockPosition::Bottom
+            {
+                self.terminal_height + 6.0
             } else {
                 0.0
             };
@@ -111,12 +115,108 @@ impl EditorView {
     pub fn save_config(&mut self) {
         self.settings.sidebar_width = self.sidebar_width;
         self.settings.terminal_height = self.terminal_height;
+        self.settings.terminal_width = self.terminal_width;
+        self.settings.terminal_dock_position = self.terminal_dock_position;
+        self.settings.markdown_split_ratio = self.markdown_split_ratio;
         let config = AppConfig {
             theme_mode: self.theme.mode,
             editor: self.settings.clone(),
         };
         if let Err(err) = config.save() {
             self.set_error_message(format!("Save settings failed: {}", err));
+        }
+    }
+
+    pub fn toggle_terminal_dock_position(&mut self, cx: &mut Context<Self>) {
+        self.terminal_dock_position = match self.terminal_dock_position {
+            TerminalDockPosition::Bottom => TerminalDockPosition::Right,
+            TerminalDockPosition::Right => TerminalDockPosition::Bottom,
+        };
+        self.terminal_maximized = false;
+        self.terminal_focused = true;
+        self.save_config();
+        cx.notify();
+    }
+
+    pub fn current_markdown_mode(&self) -> MarkdownViewMode {
+        self.current_buffer()
+            .filter(|b| b.is_markdown())
+            .and_then(|b| self.markdown_modes.get(&b.id()).copied())
+            .unwrap_or(MarkdownViewMode::Source)
+    }
+
+    pub fn set_markdown_mode(&mut self, mode: MarkdownViewMode, cx: &mut Context<Self>) {
+        if let Some(buf) = self.current_buffer()
+            && buf.is_markdown()
+        {
+            let id = buf.id();
+            self.markdown_modes.insert(id, mode);
+            self.terminal_focused = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_markdown_split(&mut self, cx: &mut Context<Self>) {
+        if let Some(buf) = self.current_buffer()
+            && buf.is_markdown()
+        {
+            let id = buf.id();
+            let next = match self.current_markdown_mode() {
+                MarkdownViewMode::Source => MarkdownViewMode::Split,
+                MarkdownViewMode::Split | MarkdownViewMode::Preview => MarkdownViewMode::Source,
+            };
+            self.markdown_modes.insert(id, next);
+            self.terminal_focused = false;
+            cx.notify();
+        }
+    }
+
+    pub fn sync_markdown_preview_scroll(&mut self, window: Option<&Window>) {
+        let Some(buf) = self.current_buffer() else {
+            return;
+        };
+        if !buf.is_markdown() || self.current_markdown_mode() != MarkdownViewMode::Split {
+            return;
+        }
+        let id = buf.id();
+        let rev = buf.revision();
+        let total_lines = buf.len_lines().max(1);
+        let vp_lines = self.editor_viewport_lines(window);
+        let max_line_scroll = total_lines.saturating_sub(vp_lines).max(1);
+        let ratio = (buf.scroll_top() as f32 / max_line_scroll as f32).clamp(0.0, 1.0);
+        let text = buf.full_text();
+        let mut cache = self.markdown_cache.borrow_mut();
+        let blocks = cache.get_or_parse(id, rev, &text);
+        let est_h = MarkdownPreview::estimate_content_height(blocks, self.settings.font_size);
+        let vp_h = self.markdown_viewport_height(window);
+        let max_px = (est_h - vp_h).max(0.0);
+        self.markdown_scroll_offsets.insert(id, ratio * max_px);
+    }
+
+    pub fn markdown_viewport_height(&self, window: Option<&Window>) -> f32 {
+        if let Some(b) = self.code_layout.text_bounds {
+            return f32::from(b.size.height).max(80.0);
+        }
+        if let Some(win) = window {
+            let win_h = f32::from(win.viewport_size().height);
+            let term_h = if self.show_terminal
+                && !self.terminals.is_empty()
+                && self.terminal_dock_position == TerminalDockPosition::Bottom
+            {
+                self.terminal_height + 6.0
+            } else {
+                0.0
+            };
+            return (win_h - 110.0 - term_h).max(80.0);
+        }
+        480.0
+    }
+
+    pub fn toggle_terminal_maximize(&mut self, cx: &mut Context<Self>) {
+        if self.show_terminal && !self.terminals.is_empty() {
+            self.terminal_maximized = !self.terminal_maximized;
+            self.terminal_focused = true;
+            cx.notify();
         }
     }
 
@@ -152,6 +252,7 @@ impl EditorView {
             self.ensure_terminal_listener(cx);
         } else {
             self.terminal_focused = false;
+            self.terminal_maximized = false;
         }
         cx.notify();
     }
@@ -176,7 +277,6 @@ impl EditorView {
         self.active_terminal = self.terminals.len() - 1;
         self.show_terminal = true;
         self.terminal_focused = true;
-        self.terminal_scroll_left = 0.0;
         self.ensure_terminal_listener(cx);
         cx.notify();
     }
@@ -188,9 +288,9 @@ impl EditorView {
         if self.terminals.is_empty() {
             self.show_terminal = false;
             self.terminal_focused = false;
+            self.terminal_maximized = false;
             self.active_terminal = 0;
             self.next_terminal_id = 1;
-            self.terminal_scroll_left = 0.0;
         } else if self.active_terminal >= self.terminals.len() {
             self.active_terminal = self.terminals.len() - 1;
         }
@@ -200,20 +300,20 @@ impl EditorView {
     pub fn close_terminal_dock(&mut self, cx: &mut Context<Self>) {
         self.show_terminal = false;
         self.terminal_focused = false;
+        self.terminal_maximized = false;
         self.terminals.clear();
         self.active_terminal = 0;
         self.next_terminal_id = 1;
-        self.terminal_scroll_left = 0.0;
         cx.notify();
     }
 
-    pub fn restart_terminal(&mut self) {
+    pub fn restart_terminal(&mut self, cx: &mut Context<Self>) {
         if let Some(term) = self.terminals.get_mut(self.active_terminal) {
             let dir = self.sidebar.root_path.clone();
             term.reload_session(dir, &self.settings.terminal_shell);
             term.title = format!("{} {}", term.shell.short_name(), term.id);
         }
-        self.terminal_scroll_left = 0.0;
+        self.ensure_terminal_listener(cx);
     }
 
     /// 事件驱动监听终端输出：后台 Reader 线程仅在有新事件时通过 TerminalNotifier 唤醒 UI，告别定时轮询
@@ -441,7 +541,9 @@ impl EditorView {
 
     pub fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.tabs.len() {
-            self.tabs.remove(idx);
+            let removed = self.tabs.remove(idx);
+            self.markdown_modes.remove(&removed.id());
+            self.markdown_scroll_offsets.remove(&removed.id());
             if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
                 self.active_tab = self.tabs.len() - 1;
             }

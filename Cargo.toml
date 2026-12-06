@@ -1,6 +1,6 @@
 [package]
 name = "bmvp-text"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 authors = ["ByteMVP Team <dev@bytemvp.com>"]
 description = "A lightweight, high-performance code editor inspired by Zed, built with pure Rust and GPUI."
@@ -20,6 +20,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 raw-window-handle = "0.6"
 regex = "1"
+alacritty_terminal = "0.26"
+pulldown-cmark = "0.12"
 
 [profile.release]
 opt-level = 3

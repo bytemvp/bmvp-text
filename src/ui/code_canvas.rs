@@ -188,6 +188,7 @@ pub struct CodePrepaintState {
     quads: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
     focus_handle: FocusHandle,
+    register_input: bool,
 }
 
 impl IntoElement for CodeCanvas {
@@ -236,6 +237,12 @@ impl Element for CodeCanvas {
         let theme = &editor.theme;
         let settings = &editor.settings;
         let focus_handle = editor.focus_handle.clone();
+        let register_input = !(editor.show_terminal
+            && !editor.terminals.is_empty()
+            && editor.terminal_focused
+            && !editor.file_finder.is_open
+            && !editor.show_settings
+            && !editor.has_pending_close());
         let line_height_f32 = (settings.font_size * settings.line_height_factor).max(14.0);
         let line_height = px(line_height_f32);
         let font_size = px(settings.font_size);
@@ -261,6 +268,7 @@ impl Element for CodeCanvas {
                 quads: Vec::new(),
                 caret: None,
                 focus_handle,
+                register_input,
             };
         };
 
@@ -438,6 +446,7 @@ impl Element for CodeCanvas {
             quads,
             caret,
             focus_handle,
+            register_input,
         }
     }
 
@@ -451,11 +460,13 @@ impl Element for CodeCanvas {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.handle_input(
-            &prepaint.focus_handle,
-            ElementInputHandler::new(bounds, self.editor.clone()),
-            cx,
-        );
+        if prepaint.register_input {
+            window.handle_input(
+                &prepaint.focus_handle,
+                ElementInputHandler::new(bounds, self.editor.clone()),
+                cx,
+            );
+        }
 
         let line_height = prepaint.layout.line_height;
         window.with_content_mask(Some(ContentMask { bounds }), |window| {

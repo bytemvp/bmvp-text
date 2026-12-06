@@ -1,25 +1,27 @@
-use crate::terminal::ansi::{
-    AnsiSpan, decode_base64_utf8, decode_oem, parse_ansi_spans, strip_ansi,
-};
-use std::cell::RefCell;
+use crate::core::logging;
+use alacritty_terminal::Term;
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::{Config as TermConfig, TermMode};
+use alacritty_terminal::tty::{self, Options as PtyOptions, Shell as PtyShell};
+use alacritty_terminal::vte::ansi::{ClearMode, Handler, Processor};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::future::poll_fn;
-use std::io::{BufRead, BufReader, Write};
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, Waker};
-use std::thread;
 
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-const DONE_PREFIX: &str = "__BMVP_DONE__";
-const DONE_SUFFIX: &str = "__";
-const PROMPT_PREFIX: &str = "__BMVP_PROMPT__";
-const PROMPT_SUFFIX: &str = "__";
+const DEFAULT_ROWS: u16 = 24;
+const DEFAULT_COLS: u16 = 80;
+const DEFAULT_CELL_W: u16 = 8;
+const DEFAULT_CELL_H: u16 = 16;
 
 #[derive(Default)]
 struct WakeState {
@@ -27,7 +29,7 @@ struct WakeState {
     waker: Option<Waker>,
 }
 
-/// 轻量级零依赖跨线程事件唤醒器，用于后台 Reader 线程按需唤醒 UI 异步消费任务
+/// 轻量级跨线程事件唤醒器，用于后台 PTY EventLoop 按需唤醒 UI 异步消费任务
 #[derive(Clone, Default)]
 pub struct TerminalNotifier {
     state: Arc<Mutex<WakeState>>,
@@ -238,67 +240,106 @@ pub fn quote_path_for_shell(shell: ShellKind, dir: &Path) -> String {
     }
 }
 
-pub fn get_shell_banner(shell: ShellKind) -> Vec<String> {
-    match shell {
-        ShellKind::Pwsh | ShellKind::PowerShell => Vec::new(),
-        ShellKind::Cmd => {
-            #[cfg(target_os = "windows")]
-            {
-                vec![
-                    "Microsoft Windows [Command Prompt]".to_string(),
-                    String::new(),
-                ]
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                vec!["Terminal Session Initialized".to_string(), String::new()]
-            }
+#[derive(Debug, Clone, Copy)]
+pub struct PtyDimensions {
+    pub columns: usize,
+    pub screen_lines: usize,
+}
+
+impl PtyDimensions {
+    pub fn new(columns: usize, screen_lines: usize) -> Self {
+        Self {
+            columns,
+            screen_lines,
         }
-        ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => vec![
-            format!("{} Terminal Session Initialized", shell.short_name()),
-            String::new(),
-        ],
     }
 }
 
-enum TermEvent {
-    Line(String),
-    CommandDone(Option<PathBuf>),
-    Prompt(String),
+impl Dimensions for PtyDimensions {
+    fn total_lines(&self) -> usize {
+        self.screen_lines
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.screen_lines
+    }
+
+    fn columns(&self) -> usize {
+        self.columns
+    }
+}
+
+#[derive(Debug)]
+enum TermBackendEvent {
+    Wakeup,
+    Title(String),
     Exited,
 }
 
-struct ShellSession {
-    pid: u32,
-    stdin: ChildStdin,
-    rx: Receiver<TermEvent>,
-    _child: Child,
+#[derive(Clone)]
+pub struct TermEventProxy {
+    tx: Sender<TermBackendEvent>,
+    notifier: Option<TerminalNotifier>,
+    pty_sender: Arc<OnceLock<EventLoopSender>>,
 }
 
-#[derive(Default)]
-struct AnsiLineCache {
-    is_light: bool,
-    lines: Vec<Option<Vec<AnsiSpan>>>,
+impl TermEventProxy {
+    fn new(tx: Sender<TermBackendEvent>, notifier: Option<TerminalNotifier>) -> Self {
+        Self {
+            tx,
+            notifier,
+            pty_sender: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn notify_ui(&self) {
+        if let Some(ref notif) = self.notifier {
+            notif.notify();
+        }
+    }
+}
+
+impl EventListener for TermEventProxy {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::Wakeup => {
+                let _ = self.tx.send(TermBackendEvent::Wakeup);
+                self.notify_ui();
+            }
+            Event::PtyWrite(text) => {
+                if let Some(sender) = self.pty_sender.get() {
+                    let _ = sender.send(Msg::Input(Cow::Owned(text.into_bytes())));
+                }
+            }
+            Event::Title(title) => {
+                let _ = self.tx.send(TermBackendEvent::Title(title));
+                self.notify_ui();
+            }
+            Event::Exit | Event::ChildExit(_) => {
+                let _ = self.tx.send(TermBackendEvent::Exited);
+                self.notify_ui();
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct SystemTerminal {
-    #[allow(dead_code)]
     pub id: usize,
     pub title: String,
     pub shell: ShellKind,
-    pub output_lines: Vec<String>,
-    pub input_buffer: String,
-    pub cursor_pos: usize,
-    pub history: Vec<String>,
-    pub history_idx: Option<usize>,
     pub current_dir: PathBuf,
-    pub scroll_offset: usize,
-    pub is_running: bool,
-    pub rendered_prompt: Option<String>,
-    session: Option<ShellSession>,
+    pub exited: bool,
+    term: Arc<FairMutex<Term<TermEventProxy>>>,
+    pty_sender: Option<EventLoopSender>,
+    event_rx: Option<Receiver<TermBackendEvent>>,
+    offline_processor: Option<Processor>,
     notifier: Option<TerminalNotifier>,
+    rows: u16,
+    cols: u16,
+    cell_width: u16,
+    cell_height: u16,
     offline: bool,
-    ansi_cache: RefCell<AnsiLineCache>,
 }
 
 impl SystemTerminal {
@@ -310,652 +351,361 @@ impl SystemTerminal {
         notifier: Option<TerminalNotifier>,
     ) -> Self {
         let shell = resolve_available_shell(shell_name);
-        let mut term = Self {
+        let (tx, rx) = channel();
+        let proxy = TermEventProxy::new(tx, notifier.clone());
+        let dims = PtyDimensions::new(DEFAULT_COLS as usize, DEFAULT_ROWS as usize);
+        let term = Arc::new(FairMutex::new(Term::new(
+            TermConfig::default(),
+            &dims,
+            proxy,
+        )));
+
+        let mut instance = Self {
             id,
             title: title.to_string(),
             shell,
-            output_lines: get_shell_banner(shell),
-            input_buffer: String::new(),
-            cursor_pos: 0,
-            history: Vec::new(),
-            history_idx: None,
             current_dir,
-            scroll_offset: 0,
-            is_running: false,
-            rendered_prompt: None,
-            session: None,
+            exited: false,
+            term,
+            pty_sender: None,
+            event_rx: Some(rx),
+            offline_processor: None,
             notifier,
+            rows: DEFAULT_ROWS,
+            cols: DEFAULT_COLS,
+            cell_width: DEFAULT_CELL_W,
+            cell_height: DEFAULT_CELL_H,
             offline: false,
-            ansi_cache: RefCell::new(AnsiLineCache::default()),
         };
-        term.start_session();
-        term
+        instance.start_session();
+        instance
     }
 
     pub fn new_offline(id: usize, title: &str, current_dir: PathBuf, shell: ShellKind) -> Self {
+        let (tx, rx) = channel();
+        let proxy = TermEventProxy::new(tx, None);
+        let dims = PtyDimensions::new(DEFAULT_COLS as usize, DEFAULT_ROWS as usize);
+        let term = Arc::new(FairMutex::new(Term::new(
+            TermConfig::default(),
+            &dims,
+            proxy,
+        )));
+
         Self {
             id,
             title: title.to_string(),
             shell,
-            output_lines: vec!["PowerShell 7".to_string(), String::new()],
-            input_buffer: String::new(),
-            cursor_pos: 0,
-            history: Vec::new(),
-            history_idx: None,
             current_dir,
-            scroll_offset: 0,
-            is_running: false,
-            rendered_prompt: None,
-            session: None,
+            exited: false,
+            term,
+            pty_sender: None,
+            event_rx: Some(rx),
+            offline_processor: Some(
+                Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new(),
+            ),
             notifier: None,
+            rows: DEFAULT_ROWS,
+            cols: DEFAULT_COLS,
+            cell_width: DEFAULT_CELL_W,
+            cell_height: DEFAULT_CELL_H,
             offline: true,
-            ansi_cache: RefCell::new(AnsiLineCache::default()),
         }
-    }
-
-    fn spawn_reader(
-        reader: impl std::io::Read + Send + 'static,
-        tx: Sender<TermEvent>,
-        notifier: Option<TerminalNotifier>,
-        send_exit: bool,
-    ) {
-        thread::spawn(move || {
-            let buf_reader = BufReader::new(reader);
-            for line_bytes in buf_reader.split(b'\n').map_while(Result::ok) {
-                let raw = decode_oem(&line_bytes);
-                let line = raw.trim_end_matches('\r').to_string();
-                let clean = strip_ansi(&line);
-                let trimmed_clean = clean.trim();
-
-                if let Some(rest) = trimmed_clean.strip_prefix(DONE_PREFIX)
-                    && let Some(dir_str) = rest.strip_suffix(DONE_SUFFIX)
-                {
-                    let dir = PathBuf::from(dir_str.trim());
-                    if tx
-                        .send(TermEvent::CommandDone(if dir.is_dir() {
-                            Some(dir)
-                        } else {
-                            None
-                        }))
-                        .is_err()
-                    {
-                        break;
-                    }
-                    if let Some(ref n) = notifier {
-                        n.notify();
-                    }
-                    continue;
-                }
-
-                if let Some(rest) = trimmed_clean.strip_prefix(PROMPT_PREFIX)
-                    && let Some(b64) = rest.strip_suffix(PROMPT_SUFFIX)
-                    && let Some(decoded) = decode_base64_utf8(b64.trim())
-                {
-                    if tx.send(TermEvent::Prompt(decoded)).is_err() {
-                        break;
-                    }
-                    if let Some(ref n) = notifier {
-                        n.notify();
-                    }
-                    continue;
-                }
-
-                if tx.send(TermEvent::Line(line)).is_err() {
-                    break;
-                }
-                if let Some(ref n) = notifier {
-                    n.notify();
-                }
-            }
-            if send_exit
-                && tx.send(TermEvent::Exited).is_ok()
-                && let Some(ref n) = notifier
-            {
-                n.notify();
-            }
-        });
-    }
-
-    fn ps_prompt_capture_snippet() -> &'static str {
-        "$__bmvp_p = if (Test-Path Function:\\prompt) { (prompt) -join \"`n\" } else { \"PS $((Get-Location).Path)> \" }; Write-Output (\"__BMVP_PROMPT__\" + [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($__bmvp_p)) + \"__\")"
     }
 
     fn start_session(&mut self) {
         self.kill_session();
+        self.exited = false;
+
+        let (tx, rx) = channel();
+        let proxy = TermEventProxy::new(tx, self.notifier.clone());
+        let dims = PtyDimensions::new(self.cols as usize, self.rows as usize);
+        let term = Arc::new(FairMutex::new(Term::new(
+            TermConfig::default(),
+            &dims,
+            proxy.clone(),
+        )));
+        self.term = term.clone();
+        self.event_rx = Some(rx);
+
         if self.offline {
+            self.offline_processor =
+                Some(Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new());
             return;
         }
 
-        let dir = if self.current_dir.is_dir() {
-            self.current_dir.clone()
-        } else {
-            PathBuf::from(".")
-        };
-
-        let mut cmd = Command::new(self.shell.executable());
-        match self.shell {
-            ShellKind::Pwsh | ShellKind::PowerShell => {
-                // 直接使用系统/用户自带的 pwsh 配置，不传入 -NoProfile 或新建 profile
-                cmd.args(["-NoExit", "-Command", "-"]);
-            }
-            ShellKind::Cmd => {
-                #[cfg(target_os = "windows")]
-                cmd.args(["/Q", "/K"]);
-            }
+        let args = match self.shell {
+            ShellKind::Pwsh | ShellKind::PowerShell => vec!["-NoLogo".to_string()],
             ShellKind::Bash | ShellKind::Zsh => {
-                cmd.arg("-s");
-            }
-            ShellKind::Fish => {}
-        }
-
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        cmd.current_dir(&dir);
-        cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-
-        match cmd.spawn() {
-            Ok(mut child) => {
-                let pid = child.id();
-                if let (Some(mut stdin), Some(stdout), Some(stderr)) =
-                    (child.stdin.take(), child.stdout.take(), child.stderr.take())
+                #[cfg(not(target_os = "windows"))]
                 {
-                    match self.shell {
-                        ShellKind::Pwsh | ShellKind::PowerShell => {
-                            let init = format!(
-                                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output \"PowerShell $($PSVersionTable.PSVersion.ToString())\"; {}\n",
-                                Self::ps_prompt_capture_snippet()
-                            );
-                            if let Err(err) =
-                                stdin.write_all(init.as_bytes()).and_then(|_| stdin.flush())
-                            {
-                                self.output_lines.push(format!("Shell init error: {}", err));
-                            }
-                        }
-                        ShellKind::Cmd => {
-                            if let Err(err) = stdin
-                                .write_all(b"@echo off\r\nchcp 65001 > nul\r\n")
-                                .and_then(|_| stdin.flush())
-                            {
-                                self.output_lines.push(format!("Shell init error: {}", err));
-                            }
-                        }
-                        ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => {}
-                    }
-
-                    let (tx, rx) = channel::<TermEvent>();
-                    Self::spawn_reader(stdout, tx.clone(), self.notifier.clone(), true);
-                    Self::spawn_reader(stderr, tx, self.notifier.clone(), false);
-
-                    self.session = Some(ShellSession {
-                        pid,
-                        stdin,
-                        rx,
-                        _child: child,
-                    });
+                    vec!["-i".to_string()]
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    Vec::new()
                 }
             }
+            ShellKind::Cmd | ShellKind::Fish => Vec::new(),
+        };
+
+        let mut env = HashMap::new();
+        env.insert("TERM".to_string(), "xterm-256color".to_string());
+        env.insert("COLORTERM".to_string(), "truecolor".to_string());
+
+        let options = PtyOptions {
+            shell: Some(PtyShell::new(self.shell.executable().to_string(), args)),
+            working_directory: self.current_dir.is_dir().then(|| self.current_dir.clone()),
+            drain_on_exit: false,
+            env,
+            #[cfg(target_os = "windows")]
+            escape_args: false,
+        };
+
+        let window_size = WindowSize {
+            num_lines: self.rows,
+            num_cols: self.cols,
+            cell_width: self.cell_width,
+            cell_height: self.cell_height,
+        };
+
+        let pty = match tty::new(&options, window_size, self.id as u64) {
+            Ok(pty) => pty,
             Err(err) => {
-                self.output_lines.push(format!(
-                    "Failed to start shell {}: {}",
+                let msg = format!(
+                    "\r\n\x1b[31m[Failed to launch {}: {}]\x1b[0m\r\n",
                     self.shell.executable(),
                     err
-                ));
+                );
+                logging::error("terminal", &format!("alacritty tty::new failed: {}", err));
+                let mut proc = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+                let mut t = self.term.lock();
+                proc.advance(&mut *t, msg.as_bytes());
+                self.exited = true;
+                return;
+            }
+        };
+
+        match EventLoop::new(term, proxy.clone(), pty, false, false) {
+            Ok(event_loop) => {
+                let sender = event_loop.channel();
+                let _ = proxy.pty_sender.set(sender.clone());
+                let _ = event_loop.spawn();
+                self.pty_sender = Some(sender);
+            }
+            Err(err) => {
+                let msg = format!("\r\n\x1b[31m[PTY event loop error: {}]\x1b[0m\r\n", err);
+                logging::error("terminal", &format!("EventLoop::new failed: {}", err));
+                let mut proc = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+                let mut t = self.term.lock();
+                proc.advance(&mut *t, msg.as_bytes());
+                self.exited = true;
             }
         }
     }
 
-    /// 非阻塞终止子进程：立即释放句柄并将进程树杀除与 wait() 下沉到后台线程
     fn kill_session(&mut self) {
-        if let Some(mut sess) = self.session.take() {
-            let pid = sess.pid;
-            drop(sess.stdin);
-            thread::spawn(move || {
-                #[cfg(target_os = "windows")]
-                {
-                    if let Err(err) = Command::new("taskkill")
-                        .args(["/F", "/T", "/PID", &pid.to_string()])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output()
-                        && err.kind() != std::io::ErrorKind::NotFound
-                    {
-                        crate::core::logging::warn(
-                            "terminal",
-                            &format!("taskkill PID {} failed: {}", pid, err),
-                        );
-                    }
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    if let Err(err) = Command::new("kill").args(["-9", &pid.to_string()]).output()
-                        && err.kind() != std::io::ErrorKind::NotFound
-                    {
-                        crate::core::logging::warn(
-                            "terminal",
-                            &format!("kill -9 PID {} failed: {}", pid, err),
-                        );
-                    }
-                }
-                if let Err(err) = sess._child.wait() {
-                    crate::core::logging::warn(
-                        "terminal",
-                        &format!("waiting child PID {} exit failed: {}", pid, err),
-                    );
-                }
-            });
+        if let Some(sender) = self.pty_sender.take() {
+            let _ = sender.send(Msg::Shutdown);
         }
+        self.event_rx = None;
     }
 
     pub fn reload_session(&mut self, default_dir: Option<PathBuf>, shell_name: &str) {
-        self.kill_session();
-        self.shell = resolve_available_shell(shell_name);
         if let Some(dir) = default_dir
             && dir.is_dir()
         {
             self.current_dir = dir;
         }
-        self.output_lines = get_shell_banner(self.shell);
-        self.ansi_cache.borrow_mut().lines.clear();
-        self.input_buffer.clear();
-        self.cursor_pos = 0;
-        self.history.clear();
-        self.history_idx = None;
-        self.scroll_offset = 0;
-        self.is_running = false;
-        self.rendered_prompt = None;
+        self.shell = resolve_available_shell(shell_name);
         self.start_session();
     }
 
     pub fn set_working_dir(&mut self, dir: PathBuf) {
         if dir.is_dir() {
-            self.current_dir = dir.clone();
-            if let Some(ref mut sess) = self.session {
-                let quoted = quote_path_for_shell(self.shell, &dir);
-                let cmd_line = match self.shell {
-                    ShellKind::Pwsh | ShellKind::PowerShell => {
-                        format!(
-                            "Set-Location -LiteralPath {}\n{}\n",
-                            quoted,
-                            Self::ps_prompt_capture_snippet()
-                        )
-                    }
-                    ShellKind::Cmd => format!("cd /d {}\r\n", quoted),
-                    ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => {
-                        format!("cd {}\n", quoted)
-                    }
-                };
-                if let Err(err) = sess
-                    .stdin
-                    .write_all(cmd_line.as_bytes())
-                    .and_then(|_| sess.stdin.flush())
-                {
-                    self.output_lines.push(format!("cd failed: {}", err));
-                }
-            }
+            self.current_dir = dir;
         }
     }
 
-    pub fn lines(&self) -> &[String] {
-        &self.output_lines
+    pub fn process_bytes(&mut self, bytes: &[u8]) {
+        let processor = self.offline_processor.get_or_insert_with(Processor::new);
+        let mut t = self.term.lock();
+        processor.advance(&mut *t, bytes);
     }
 
-    /// 读取并按需缓存指定行的 ANSI 解析结果
-    pub fn spans_for_line(&self, line_idx: usize, is_light: bool) -> Vec<AnsiSpan> {
-        let Some(raw) = self.output_lines.get(line_idx) else {
-            return Vec::new();
-        };
-        let mut cache = self.ansi_cache.borrow_mut();
-        if cache.is_light != is_light {
-            cache.is_light = is_light;
-            cache.lines.clear();
-        }
-        if cache.lines.len() < self.output_lines.len() {
-            cache.lines.resize(self.output_lines.len(), None);
-        }
-        if let Some(ref cached) = cache.lines[line_idx] {
-            return cached.clone();
-        }
-        let parsed = parse_ansi_spans(raw, is_light);
-        cache.lines[line_idx] = Some(parsed.clone());
-        parsed
-    }
-
-    pub fn current_prompt(&self) -> String {
-        match self.shell {
-            ShellKind::Pwsh | ShellKind::PowerShell => {
-                format!("PS {}>", self.current_dir.display())
-            }
-            ShellKind::Cmd => format!("{}>", self.current_dir.display()),
-            ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => {
-                format!("{} $", self.current_dir.display())
-            }
-        }
-    }
-
-    /// 返回当前生效的提示符多行文本（优先使用 pwsh 自身 prompt() 函数渲染的原生提示符）
-    pub fn active_prompt_lines(&self) -> Vec<String> {
-        if let Some(ref raw) = self.rendered_prompt {
-            let mut lines: Vec<String> = raw
-                .split('\n')
-                .map(|l| l.trim_end_matches('\r').to_string())
-                .collect();
-            while lines.len() > 1 && strip_ansi(lines.last().unwrap_or(&String::new())).is_empty() {
-                lines.pop();
-            }
-            if !lines.is_empty() && !(lines.len() == 1 && strip_ansi(&lines[0]).is_empty()) {
-                return lines;
-            }
-        }
-        vec![format!("{} ", self.current_prompt())]
-    }
-
-    /// 消费后台交互式 Shell 输出队列，返回是否有新事件产生
     pub fn poll_output(&mut self) -> bool {
-        let mut had_messages = false;
+        let mut updated = false;
         let mut exited = false;
-        if let Some(ref sess) = self.session {
-            while let Ok(ev) = sess.rx.try_recv() {
-                had_messages = true;
+        let mut new_title: Option<String> = None;
+
+        if let Some(ref rx) = self.event_rx {
+            while let Ok(ev) = rx.try_recv() {
                 match ev {
-                    TermEvent::Line(msg) => {
-                        self.output_lines.push(msg);
+                    TermBackendEvent::Wakeup => {
+                        updated = true;
                     }
-                    TermEvent::CommandDone(new_dir) => {
-                        self.is_running = false;
-                        if let Some(d) = new_dir {
-                            self.current_dir = d;
+                    TermBackendEvent::Title(title) => {
+                        let trimmed = title.trim();
+                        if !trimmed.is_empty() {
+                            new_title = Some(trimmed.to_string());
                         }
+                        updated = true;
                     }
-                    TermEvent::Prompt(prompt_str) => {
-                        self.rendered_prompt = Some(prompt_str);
-                    }
-                    TermEvent::Exited => {
-                        self.is_running = false;
+                    TermBackendEvent::Exited => {
                         exited = true;
+                        updated = true;
                     }
                 }
             }
         }
-        if exited {
-            self.session = None;
+
+        if let Some(t) = new_title {
+            self.title = t;
         }
-        if self.output_lines.len() > 5000 {
-            let drain_count = self.output_lines.len() - 5000;
-            self.output_lines.drain(0..drain_count);
-            let mut cache = self.ansi_cache.borrow_mut();
-            if cache.lines.len() >= drain_count {
-                cache.lines.drain(0..drain_count);
-            } else {
-                cache.lines.clear();
-            }
+        if exited && !self.exited {
+            self.exited = true;
+            let mut proc = Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::new();
+            let mut term = self.term.lock();
+            proc.advance(&mut *term, b"\r\n\x1b[90m[Process exited]\x1b[0m\r\n");
         }
-        had_messages
+        updated
     }
 
-    fn push_prompt_with_command(&mut self, cmd_text: &str) {
-        let mut prompt_lines = self.active_prompt_lines();
-        if let Some(last) = prompt_lines.pop() {
-            for line in prompt_lines {
-                self.output_lines.push(line);
-            }
-            let sep = if strip_ansi(&last).ends_with(' ') || cmd_text.is_empty() {
-                ""
-            } else {
-                " "
-            };
-            self.output_lines
-                .push(format!("{}{}{}", last, sep, cmd_text));
-        }
-    }
-
-    pub fn send_input(&mut self, text: &str) {
-        self.scroll_offset = 0;
-        let trimmed = text.trim();
-
-        if trimmed.is_empty() {
-            self.push_prompt_with_command("");
-            self.cursor_pos = 0;
+    pub fn write_bytes(&mut self, data: &[u8]) {
+        if data.is_empty() {
             return;
         }
-
-        self.history.push(trimmed.to_string());
-        self.history_idx = None;
-        self.push_prompt_with_command(trimmed);
-        self.cursor_pos = 0;
-
-        let lower = trimmed.to_lowercase();
-        if lower == "cls" || lower == "clear" {
-            self.output_lines.clear();
-            self.ansi_cache.borrow_mut().lines.clear();
-            return;
-        }
-
-        if self.offline {
-            return;
-        }
-
-        if self.session.is_none() {
-            self.start_session();
-        }
-
-        if let Some(ref mut sess) = self.session {
-            self.is_running = true;
-            let payload = match self.shell {
-                ShellKind::Pwsh | ShellKind::PowerShell => {
-                    format!(
-                        "{}\nWrite-Output \"{}$((Get-Location).Path){}\"\n{}\n",
-                        trimmed,
-                        DONE_PREFIX,
-                        DONE_SUFFIX,
-                        Self::ps_prompt_capture_snippet()
-                    )
-                }
-                ShellKind::Cmd => {
-                    format!("{}\r\necho {}%CD%{}\r\n", trimmed, DONE_PREFIX, DONE_SUFFIX)
-                }
-                ShellKind::Bash | ShellKind::Zsh | ShellKind::Fish => {
-                    format!(
-                        "{}\nprintf \"{}\"\"%s{}\\n\" \"$PWD\"\n",
-                        trimmed, DONE_PREFIX, DONE_SUFFIX
-                    )
-                }
-            };
-            if let Err(e) = sess
-                .stdin
-                .write_all(payload.as_bytes())
-                .and_then(|_| sess.stdin.flush())
-            {
-                self.is_running = false;
-                self.output_lines.push(format!("Shell write error: {}", e));
-                self.session = None;
-            }
-        }
-    }
-
-    pub fn auto_complete(&mut self) {
-        let trimmed = self.input_buffer.trim_end();
-        if trimmed.is_empty() {
-            return;
-        }
-        let last_word = trimmed.split_whitespace().last().unwrap_or("");
-        if last_word.is_empty() {
-            return;
-        }
-
-        let path_obj = Path::new(last_word);
-        let (search_dir, file_prefix) = if last_word.ends_with('/') || last_word.ends_with('\\') {
-            let joined = self.current_dir.join(path_obj);
-            (joined, String::new())
-        } else if let Some(parent) = path_obj.parent()
-            && !parent.as_os_str().is_empty()
         {
-            let file_part = path_obj
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            (self.current_dir.join(parent), file_part)
-        } else {
-            (self.current_dir.clone(), last_word.to_string())
-        };
+            let mut term = self.term.lock();
+            if term.grid().display_offset() > 0 {
+                term.scroll_display(Scroll::Bottom);
+            }
+            term.selection = None;
+        }
+        if let Some(ref sender) = self.pty_sender
+            && let Err(err) = sender.send(Msg::Input(Cow::Owned(data.to_vec())))
+        {
+            logging::warn("terminal", &format!("pty send failed: {}", err));
+        }
+    }
 
-        if let Ok(entries) = std::fs::read_dir(&search_dir) {
-            let mut matches = Vec::new();
-            let prefix_lower = file_prefix.to_lowercase();
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.to_lowercase().starts_with(&prefix_lower) {
-                    let is_dir = entry.path().is_dir();
-                    matches.push((name, is_dir));
-                }
-            }
-            matches.sort_by_key(|a| a.0.to_lowercase());
-            if let Some((first_match, is_dir)) = matches.first() {
-                let prefix_chars = file_prefix.chars().count();
-                let remaining: String = first_match.chars().skip(prefix_chars).collect();
-                self.input_buffer.push_str(&remaining);
-                if *is_dir {
-                    #[cfg(target_os = "windows")]
-                    self.input_buffer.push('\\');
-                    #[cfg(not(target_os = "windows"))]
-                    self.input_buffer.push('/');
-                }
-                self.cursor_pos = self.input_buffer.chars().count();
-            }
+    pub fn resize(&mut self, rows: u16, cols: u16, cell_width: u16, cell_height: u16) -> bool {
+        let rows = rows.max(2);
+        let cols = cols.max(10);
+        let cell_width = cell_width.max(4);
+        let cell_height = cell_height.max(8);
+
+        if self.rows == rows
+            && self.cols == cols
+            && self.cell_width == cell_width
+            && self.cell_height == cell_height
+        {
+            return false;
+        }
+
+        self.rows = rows;
+        self.cols = cols;
+        self.cell_width = cell_width;
+        self.cell_height = cell_height;
+
+        let dims = PtyDimensions::new(cols as usize, rows as usize);
+        {
+            let mut term = self.term.lock();
+            term.resize(dims);
+        }
+
+        if let Some(ref sender) = self.pty_sender {
+            let _ = sender.send(Msg::Resize(WindowSize {
+                num_lines: rows,
+                num_cols: cols,
+                cell_width,
+                cell_height,
+            }));
+        }
+        true
+    }
+
+    pub fn term(&self) -> &Arc<FairMutex<Term<TermEventProxy>>> {
+        &self.term
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        (self.rows, self.cols)
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::APP_CURSOR)
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    pub fn scrollback_offset(&self) -> usize {
+        self.term.lock().grid().display_offset()
+    }
+
+    pub fn scroll_up(&mut self, lines: usize) {
+        self.term.lock().scroll_display(Scroll::Delta(lines as i32));
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.term
+            .lock()
+            .scroll_display(Scroll::Delta(-(lines as i32)));
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.term.lock().scroll_display(Scroll::Bottom);
+    }
+
+    pub fn clear(&mut self) {
+        {
+            let mut term = self.term.lock();
+            term.selection = None;
+            term.clear_screen(ClearMode::All);
+            term.clear_screen(ClearMode::Saved);
+            term.scroll_display(Scroll::Bottom);
+        }
+        if !self.offline && !self.exited {
+            self.write_bytes(b"\x0c");
         }
     }
 
     pub fn interrupt(&mut self) {
-        let was_running = self.is_running;
-        let input = self.input_buffer.clone();
-        self.input_buffer.clear();
-        self.cursor_pos = 0;
-        self.push_prompt_with_command(&format!("{}^C", input));
-        self.scroll_offset = 0;
+        self.write_bytes(b"\x03");
+    }
 
-        if was_running {
-            self.is_running = false;
-            self.start_session();
+    pub fn clear_selection(&mut self) {
+        self.term.lock().selection = None;
+    }
+
+    pub fn start_selection(
+        &mut self,
+        viewport_row: usize,
+        col: usize,
+        side: Side,
+        ty: SelectionType,
+    ) {
+        let mut term = self.term.lock();
+        let display_offset = term.grid().display_offset() as i32;
+        let line = Line(viewport_row as i32 - display_offset);
+        let point = Point::new(line, Column(col));
+        term.selection = Some(Selection::new(ty, point, side));
+    }
+
+    pub fn update_selection(&mut self, viewport_row: usize, col: usize, side: Side) {
+        let mut term = self.term.lock();
+        let display_offset = term.grid().display_offset() as i32;
+        let line = Line(viewport_row as i32 - display_offset);
+        let point = Point::new(line, Column(col));
+        if let Some(ref mut sel) = term.selection {
+            sel.update(point, side);
         }
     }
 
-    pub fn clear(&mut self) {
-        self.output_lines.clear();
-        self.ansi_cache.borrow_mut().lines.clear();
-        self.scroll_offset = 0;
-        self.input_buffer.clear();
-        self.cursor_pos = 0;
-    }
-
-    pub fn scroll_up(&mut self, lines: usize) {
-        let count = self.output_lines.len();
-        self.scroll_offset = (self.scroll_offset + lines).min(count.saturating_sub(1));
-    }
-
-    pub fn scroll_down(&mut self, lines: usize) {
-        self.scroll_offset = self.scroll_offset.saturating_sub(lines);
-    }
-
-    pub fn scroll_to_bottom(&mut self) {
-        self.scroll_offset = 0;
-    }
-
-    pub fn history_prev(&mut self) {
-        if self.history.is_empty() {
-            return;
-        }
-        let next_idx = match self.history_idx {
-            Some(idx) => idx.saturating_sub(1),
-            None => self.history.len() - 1,
-        };
-        self.history_idx = Some(next_idx);
-        if let Some(cmd) = self.history.get(next_idx) {
-            self.input_buffer = cmd.clone();
-            self.cursor_pos = self.input_buffer.chars().count();
-        }
-    }
-
-    pub fn history_next(&mut self) {
-        if let Some(idx) = self.history_idx {
-            if idx + 1 < self.history.len() {
-                let next_idx = idx + 1;
-                self.history_idx = Some(next_idx);
-                if let Some(cmd) = self.history.get(next_idx) {
-                    self.input_buffer = cmd.clone();
-                    self.cursor_pos = self.input_buffer.chars().count();
-                }
-            } else {
-                self.history_idx = None;
-                self.input_buffer.clear();
-                self.cursor_pos = 0;
-            }
-        }
-    }
-
-    fn char_byte_index(&self, char_idx: usize) -> usize {
-        self.input_buffer
-            .char_indices()
-            .nth(char_idx)
-            .map(|(b, _)| b)
-            .unwrap_or(self.input_buffer.len())
-    }
-
-    pub fn insert_char(&mut self, c: char) {
-        let byte_idx = self.char_byte_index(self.cursor_pos);
-        self.input_buffer.insert(byte_idx, c);
-        self.cursor_pos += 1;
-    }
-
-    pub fn insert_str(&mut self, text: &str) {
-        let filtered: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
-        if filtered.is_empty() {
-            return;
-        }
-        let added_chars = filtered.chars().count();
-        let byte_idx = self.char_byte_index(self.cursor_pos);
-        self.input_buffer.insert_str(byte_idx, &filtered);
-        self.cursor_pos += added_chars;
-    }
-
-    pub fn delete_backspace(&mut self) {
-        if self.cursor_pos > 0 {
-            let target_char = self.cursor_pos - 1;
-            let byte_idx = self.char_byte_index(target_char);
-            if byte_idx < self.input_buffer.len() {
-                self.input_buffer.remove(byte_idx);
-                self.cursor_pos = target_char;
-            }
-        }
-    }
-
-    pub fn delete_forward(&mut self) {
-        let byte_idx = self.char_byte_index(self.cursor_pos);
-        if byte_idx < self.input_buffer.len() {
-            self.input_buffer.remove(byte_idx);
-        }
-    }
-
-    pub fn move_cursor_left(&mut self) {
-        self.cursor_pos = self.cursor_pos.saturating_sub(1);
-    }
-
-    pub fn move_cursor_right(&mut self) {
-        let char_count = self.input_buffer.chars().count();
-        self.cursor_pos = (self.cursor_pos + 1).min(char_count);
-    }
-
-    pub fn move_cursor_home(&mut self) {
-        self.cursor_pos = 0;
-    }
-
-    pub fn move_cursor_end(&mut self) {
-        self.cursor_pos = self.input_buffer.chars().count();
-    }
-
-    pub fn clear_input_line(&mut self) {
-        self.input_buffer.clear();
-        self.cursor_pos = 0;
+    pub fn selected_text(&self) -> Option<String> {
+        let term = self.term.lock();
+        term.selection_to_string().filter(|s| !s.is_empty())
     }
 
     pub fn open_external(&self) -> Result<(), String> {
@@ -1028,64 +778,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_terminal_basic_and_unicode_inplace_editing() {
+    fn test_alacritty_offline_grid_selection_and_scrollback() {
         let mut term =
             SystemTerminal::new_offline(1, "pwsh 1", PathBuf::from("."), ShellKind::Pwsh);
         assert_eq!(term.id, 1);
-        assert_eq!(term.title, "pwsh 1");
-        assert!(!term.lines().is_empty());
-        assert!(term.current_prompt().starts_with("PS "));
+        assert_eq!(term.size(), (24, 80));
 
-        term.insert_str("echo 你好");
-        assert_eq!(term.input_buffer, "echo 你好");
-        assert_eq!(term.cursor_pos, 7);
+        term.process_bytes(b"\x1b[32mhello\x1b[0m world\r\nsecond line");
+        {
+            let t = term.term().lock();
+            assert_eq!(t.grid()[Line(0)][Column(0)].c, 'h');
+            assert_eq!(t.grid()[Line(1)][Column(0)].c, 's');
+        }
 
-        term.move_cursor_left();
-        assert_eq!(term.cursor_pos, 6);
-        term.insert_char('!');
-        assert_eq!(term.input_buffer, "echo 你!好");
+        term.start_selection(0, 1, Side::Left, SelectionType::Semantic);
+        assert_eq!(term.selected_text().as_deref(), Some("hello"));
 
-        term.delete_forward();
-        assert_eq!(term.input_buffer, "echo 你!");
+        term.start_selection(0, 6, Side::Left, SelectionType::Simple);
+        term.update_selection(1, 5, Side::Right);
+        assert_eq!(term.selected_text().as_deref(), Some("world\nsecond"));
 
-        term.move_cursor_home();
-        assert_eq!(term.cursor_pos, 0);
-
-        term.move_cursor_end();
-        assert_eq!(term.cursor_pos, 7);
-
-        term.delete_backspace();
-        assert_eq!(term.input_buffer, "echo 你");
-
-        term.clear_input_line();
-        assert_eq!(term.input_buffer, "");
-        assert_eq!(term.cursor_pos, 0);
-    }
-
-    #[test]
-    fn test_terminal_history_and_clear_offline() {
-        let mut term =
-            SystemTerminal::new_offline(1, "pwsh 1", PathBuf::from("."), ShellKind::Pwsh);
-        term.send_input("dir");
-        term.send_input("cargo --version");
-        assert_eq!(term.history.len(), 2);
-
-        term.history_prev();
-        assert_eq!(term.input_buffer, "cargo --version");
-
-        term.history_prev();
-        assert_eq!(term.input_buffer, "dir");
-
-        term.history_next();
-        assert_eq!(term.input_buffer, "cargo --version");
+        for i in 0..40 {
+            term.process_bytes(format!("\r\nline {}", i).as_bytes());
+        }
+        term.scroll_up(5);
+        assert!(term.scrollback_offset() > 0);
+        term.scroll_to_bottom();
+        assert_eq!(term.scrollback_offset(), 0);
 
         term.clear();
-        assert_eq!(term.input_buffer, "");
-        assert_eq!(term.scroll_offset, 0);
+        assert!(term.selected_text().is_none());
+        assert_eq!(term.term().lock().grid()[Line(0)][Column(0)].c, ' ');
     }
 
     #[test]
-    fn test_quote_path_for_shell_and_ansi_cache() {
+    fn test_quote_path_for_shell_escaping() {
         assert_eq!(
             quote_path_for_shell(ShellKind::Pwsh, Path::new("C:\\a'b\\$c")),
             "'C:\\a''b\\$c'"
@@ -1098,13 +825,6 @@ mod tests {
             quote_path_for_shell(ShellKind::Cmd, Path::new("C:\\a\"b")),
             "\"C:\\ab\""
         );
-
-        let mut term =
-            SystemTerminal::new_offline(1, "pwsh 1", PathBuf::from("."), ShellKind::Pwsh);
-        term.output_lines.push("\x1b[32mok\x1b[0m".to_string());
-        let spans = term.spans_for_line(term.output_lines.len() - 1, true);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].text, "ok");
     }
 
     #[test]
@@ -1114,5 +834,38 @@ mod tests {
         let mut guard = notifier.state.lock().unwrap();
         assert!(guard.pending);
         guard.pending = false;
+    }
+
+    #[test]
+    #[ignore = "spawns real OS shell via PTY; run manually to verify live ConPTY/PTY"]
+    fn test_live_pty_echo_smoke() {
+        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        #[cfg(target_os = "windows")]
+        let shell_name = "cmd";
+        #[cfg(not(target_os = "windows"))]
+        let shell_name = "bash";
+
+        let mut term = SystemTerminal::new(99, "smoke", dir, shell_name, None);
+        assert!(!term.exited, "PTY failed to start");
+        term.write_bytes(b"echo BMVP_PTY_OK\r");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut found = false;
+        while std::time::Instant::now() < deadline {
+            term.poll_output();
+            let guard = term.term().lock();
+            let content = guard.renderable_content();
+            let mut text = String::new();
+            for cell in content.display_iter {
+                text.push(cell.c);
+            }
+            if text.contains("BMVP_PTY_OK") {
+                found = true;
+                break;
+            }
+            drop(guard);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(found, "Did not observe echoed marker in live PTY grid");
     }
 }

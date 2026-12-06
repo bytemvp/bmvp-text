@@ -8,6 +8,14 @@ pub const PRIMARY_MODIFIER_LABEL: &str = if cfg!(target_os = "macos") {
     "Ctrl"
 };
 
+pub const UI_FONT_FAMILY: &str = if cfg!(target_os = "macos") {
+    ".SystemUIFont"
+} else if cfg!(target_os = "windows") {
+    "Segoe UI"
+} else {
+    "sans-serif"
+};
+
 pub const USES_MACOS_TRAFFIC_LIGHTS: bool = cfg!(target_os = "macos");
 pub const MACOS_TRAFFIC_LIGHT_PADDING_PX: f32 = 76.0;
 
@@ -96,4 +104,70 @@ pub fn start_window_drag(window: &Window) {
         return;
     }
     window.start_window_move();
+}
+
+/// 校验外部 URL 协议安全性（仅允许 http / https / mailto，且禁止空白与控制字符）
+pub fn is_safe_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+/// 使用系统默认浏览器非阻塞打开安全 URL
+pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !is_safe_external_url(trimmed) {
+        return Err(format!("Unsupported or unsafe URL scheme: {}", url));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch browser: {}", e))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch browser: {}", e))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed to launch browser: {}", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_external_url;
+
+    #[test]
+    fn test_external_url_validation() {
+        assert!(is_safe_external_url("https://zed.dev/docs"));
+        assert!(is_safe_external_url("http://localhost:3000/test?a=1&b=2"));
+        assert!(is_safe_external_url("mailto:dev@example.com"));
+        assert!(!is_safe_external_url(""));
+        assert!(!is_safe_external_url(
+            "file:///C:/Windows/System32/calc.exe"
+        ));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(!is_safe_external_url("https://example.com/a b"));
+    }
 }

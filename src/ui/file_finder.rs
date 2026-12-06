@@ -243,7 +243,7 @@ impl FileFinder {
     pub fn render(
         &self,
         theme: &Theme,
-        font_family: &str,
+        _font_family: &str,
         callbacks: FileFinderCallbacks,
     ) -> AnyElement {
         let visible_items = self
@@ -253,7 +253,6 @@ impl FileFinder {
             .skip(self.scroll_offset)
             .take(VISIBLE_ROWS);
         let mut list_elements = Vec::new();
-        let icon_font = font_family.to_string();
 
         for (display_idx, &file_idx) in visible_items {
             let (path, rel) = &self.all_files[file_idx];
@@ -262,7 +261,7 @@ impl FileFinder {
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| rel.clone());
-            let (badge_label, badge_color) = icons::file_badge_style(&file_name, theme);
+            let (file_icon, icon_color) = icons::file_icon_style(&file_name, theme);
 
             let bg = if is_selected {
                 theme.bg_selected
@@ -317,16 +316,12 @@ impl FileFinder {
                         .gap_2()
                         .child(
                             div()
-                                .w(px(26.0))
+                                .w(px(18.0))
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(badge_color)
-                                .font_family(icon_font.clone())
-                                .child(badge_label),
+                                .child(icons::render_icon(file_icon, px(13.5), icon_color)),
                         )
                         .child(
                             div()

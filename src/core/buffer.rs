@@ -145,6 +145,18 @@ impl TextBuffer {
         self.id
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn full_text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    pub fn is_markdown(&self) -> bool {
+        self.language() == "Markdown"
+    }
+
     pub fn scroll_top(&self) -> usize {
         self.scroll_top
     }
@@ -1108,7 +1120,11 @@ impl TextBuffer {
                 "Rust"
             } else if lower.ends_with(".toml") {
                 "TOML"
-            } else if lower.ends_with(".md") {
+            } else if lower.ends_with(".md")
+                || lower.ends_with(".markdown")
+                || lower.ends_with(".mdx")
+                || lower.ends_with(".mkd")
+            {
                 "Markdown"
             } else if lower.ends_with(".json") {
                 "JSON"

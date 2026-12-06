@@ -55,7 +55,7 @@ impl StatusBar {
         let on_cycle_tab = callbacks.on_cycle_tab_size;
 
         div()
-            .h(px(26.0))
+            .h(px(24.0))
             .w_full()
             .bg(theme.bg_activity_bar)
             .border_t_1()
@@ -63,17 +63,17 @@ impl StatusBar {
             .flex()
             .items_center()
             .justify_between()
-            .px_2p5()
-            .text_size(px(11.5))
+            .px_2()
+            .text_size(px(11.0))
             .text_color(theme.text_secondary)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .child(
                         div()
-                            .h(px(20.0))
+                            .h(px(18.0))
                             .w(px(22.0))
                             .rounded_xs()
                             .flex()
@@ -88,7 +88,7 @@ impl StatusBar {
                             .hover(|s| s.bg(theme.bg_hover))
                             .child(icons::render_icon(
                                 IconName::SidebarLeft,
-                                px(13.0),
+                                px(12.5),
                                 if show_sidebar {
                                     theme.accent
                                 } else {
@@ -102,50 +102,44 @@ impl StatusBar {
                     )
                     .child(
                         div()
-                            .h(px(20.0))
-                            .px_1p5()
+                            .h(px(18.0))
+                            .w(px(22.0))
                             .rounded_xs()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .justify_center()
                             .cursor_pointer()
                             .bg(if show_terminal {
                                 theme.bg_hover
                             } else {
                                 theme.bg_activity_bar
                             })
-                            .text_color(if show_terminal {
-                                theme.text_primary
-                            } else {
-                                theme.text_secondary
-                            })
-                            .hover(|s| s.bg(theme.bg_hover).text_color(theme.text_primary))
+                            .hover(|s| s.bg(theme.bg_hover))
                             .child(icons::render_icon(
                                 IconName::Terminal,
-                                px(13.0),
+                                px(12.5),
                                 if show_terminal {
-                                    theme.text_primary
+                                    theme.accent
                                 } else {
                                     theme.text_secondary
                                 },
                             ))
-                            .child("Terminal")
                             .on_mouse_down(MouseButton::Left, move |_, win, cx| {
                                 cx.stop_propagation();
                                 on_terminal(win, cx);
                             }),
                     )
-                    .child(div().w(px(1.0)).h(px(12.0)).bg(theme.border_subtle))
                     .children(if is_dirty {
                         Some(
                             div()
+                                .pl_1p5()
                                 .flex()
                                 .items_center()
                                 .gap_1()
                                 .child(
                                     div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
+                                        .w(px(5.0))
+                                        .h(px(5.0))
                                         .rounded_full()
                                         .bg(theme.dirty_indicator),
                                 )
@@ -157,6 +151,7 @@ impl StatusBar {
                     .children(status_message.map(|(msg, is_error)| {
                         let on_clear_msg = Rc::clone(&on_clear_msg);
                         div()
+                            .ml_1()
                             .h(px(18.0))
                             .px_2()
                             .rounded_xs()
@@ -181,13 +176,13 @@ impl StatusBar {
                     .gap_2p5()
                     .child(
                         div()
-                            .h(px(20.0))
+                            .h(px(18.0))
                             .px_1()
                             .rounded_xs()
                             .flex()
                             .items_center()
                             .gap_1()
-                            .text_color(theme.text_primary)
+                            .text_color(theme.text_secondary)
                             .child(pos_text)
                             .children(if !sel_text.is_empty() {
                                 Some(div().text_color(theme.accent).child(sel_text))
@@ -197,8 +192,8 @@ impl StatusBar {
                     )
                     .child(
                         div()
-                            .h(px(20.0))
-                            .px_1p5()
+                            .h(px(18.0))
+                            .px_1()
                             .rounded_xs()
                             .flex()
                             .items_center()
@@ -207,8 +202,8 @@ impl StatusBar {
                     )
                     .child(
                         div()
-                            .h(px(20.0))
-                            .px_1p5()
+                            .h(px(18.0))
+                            .px_1()
                             .rounded_xs()
                             .flex()
                             .items_center()
