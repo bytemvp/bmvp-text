@@ -13,7 +13,9 @@ use crate::ui::code_canvas::{CodeCanvas, CodeLayoutState};
 use crate::ui::confirm_modal::{ConfirmModal, PendingClose};
 use crate::ui::file_finder::{FileFinder, FileFinderCallbacks};
 use crate::ui::find_replace::{FindReplaceCallbacks, FindState};
-use crate::ui::markdown_preview::{MarkdownPreview, MarkdownPreviewCallbacks, MarkdownViewMode};
+use crate::ui::markdown_preview::{
+    MarkdownPreview, MarkdownPreviewCallbacks, MarkdownRenderOptions, MarkdownViewMode,
+};
 use crate::ui::scrollbar;
 use crate::ui::settings_modal::{FontDropdownTarget, SettingsModal, SettingsModalCallbacks};
 use crate::ui::sidebar_view::{SidebarCallbacks, SidebarView};
@@ -124,7 +126,7 @@ pub struct EditorView {
     pub highlight_cache: RefCell<HighlightCache>,
     pub markdown_cache: RefCell<MarkdownCache>,
     pub markdown_modes: HashMap<usize, MarkdownViewMode>,
-    pub markdown_scroll_offsets: HashMap<usize, f32>,
+    pub markdown_scroll_handles: HashMap<usize, ScrollHandle>,
     pub markdown_split_ratio: f32,
     pub resizing_markdown_split: bool,
     pub ime_marked_range: Option<Range<usize>>,
@@ -155,35 +157,6 @@ pub struct EditorView {
 
 impl EditorView {
     pub fn new(window: &mut Window, startup: StartupArgs, cx: &mut Context<Self>) -> Self {
-        let mod_key = window_controls::PRIMARY_MODIFIER_LABEL;
-        let initial_text = format!(
-            r#"// Welcome to bmvp-text
-// A lightweight, high-performance editor inspired by Zed
-// Pure Rust + GPUI · Zero AI bloat · Instant response
-
-fn main() {{
-    let editor = "Zed-style Lightweight Editor";
-    println!("Fast, clean, and distraction-free: {{}}", editor);
-}}
-
-// Shortcuts:
-//   {m}+P         : File Finder / Quick Open
-//   {m}+F / H     : Find / Replace in File
-//   {m}+Shift+V   : Toggle Markdown Split Preview
-//   {m}+`         : Toggle Terminal Dock
-//   {m}+,         : Preferences (Themes, Fonts, Shell)
-//   {m}+B         : Toggle Project Explorer
-//   {m}+O / S     : Open / Save File
-//   {m}+N / W     : New / Close Tab
-//   {m}+Z / Y     : Undo / Redo
-//   {m}+C / X / V : Clipboard Copy, Cut, Paste
-//   {m}+A         : Select All
-//   {m}+D         : Duplicate Line
-//   {m}+/         : Toggle Comment
-//   {m}+Q         : Quit Application
-"#,
-            m = mod_key
-        );
         let config = AppConfig::load();
         let mut sidebar = Sidebar::new();
         if let Some(ref root) = startup.root_dir {
@@ -204,9 +177,6 @@ fn main() {{
             } else {
                 tabs.push(TextBuffer::new_with_path(file));
             }
-        }
-        if tabs.is_empty() {
-            tabs.push(TextBuffer::from_str(&initial_text));
         }
 
         Self {
@@ -233,7 +203,7 @@ fn main() {{
             highlight_cache: RefCell::new(HighlightCache::new()),
             markdown_cache: RefCell::new(MarkdownCache::new()),
             markdown_modes: HashMap::new(),
-            markdown_scroll_offsets: HashMap::new(),
+            markdown_scroll_handles: HashMap::new(),
             markdown_split_ratio: config.editor.markdown_split_ratio.clamp(0.2, 0.8),
             resizing_markdown_split: false,
             ime_marked_range: None,
@@ -299,6 +269,8 @@ fn main() {{
         let Some(buffer) = self.current_buffer() else {
             return div()
                 .flex_1()
+                .min_h_0()
+                .min_w_0()
                 .relative()
                 .flex()
                 .items_center()
@@ -565,30 +537,45 @@ fn main() {{
             .into_any_element()
     }
 
-    fn render_markdown_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_markdown_pane(
+        &self,
+        window: &Window,
+        scroll_handle: &ScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(buf) = self.current_buffer() else {
             return div().flex_1().bg(self.theme.bg_editor).into_any_element();
         };
         let tab_id = buf.id();
         let rev = buf.revision();
         let text = buf.full_text();
-        let scroll_offset = self
-            .markdown_scroll_offsets
-            .get(&tab_id)
-            .copied()
-            .unwrap_or(0.0);
         let vp_h = self.markdown_viewport_height(Some(window));
         let mut cache = self.markdown_cache.borrow_mut();
         let blocks = cache.get_or_parse(tab_id, rev, &text);
-        let est_h = MarkdownPreview::estimate_content_height(blocks, self.settings.font_size);
-        let max_scroll = (est_h - vp_h).max(0.0);
+        let sb_handle = scroll_handle.clone();
+        let on_scrollbar_mouse_down =
+            Rc::new(cx.listener(move |_this, event: &MouseDownEvent, _win, cx| {
+                let bounds = sb_handle.bounds();
+                let max_y = f32::from(sb_handle.max_offset().height).max(0.0);
+                let track_h = f32::from(bounds.size.height);
+                if max_y > 0.5 && track_h > 1.0 {
+                    let local_y = (f32::from(event.position.y) - f32::from(bounds.origin.y))
+                        .clamp(0.0, track_h);
+                    let ratio = (local_y / track_h).clamp(0.0, 1.0);
+                    sb_handle.set_offset(point(px(0.0), px(-(ratio * max_y))));
+                    cx.notify();
+                }
+            }));
 
         MarkdownPreview::render(
             blocks,
-            scroll_offset,
-            vp_h,
-            &self.settings.font_family,
-            self.settings.font_size,
+            scroll_handle,
+            MarkdownRenderOptions {
+                tab_id,
+                fallback_viewport_height: vp_h,
+                mono_font: &self.settings.font_family,
+                base_font_size: self.settings.font_size,
+            },
             &self.theme,
             MarkdownPreviewCallbacks {
                 on_open_link: Self::cb1(cx, |this, url: String, _win, cx| {
@@ -597,32 +584,39 @@ fn main() {{
                         cx.notify();
                     }
                 }),
-                on_scroll_wheel: Self::cb1(cx, move |this, delta_px: f32, _win, cx| {
-                    let cur = this
-                        .markdown_scroll_offsets
-                        .get(&tab_id)
-                        .copied()
-                        .unwrap_or(0.0);
-                    let next = (cur + delta_px).clamp(0.0, max_scroll);
-                    this.markdown_scroll_offsets.insert(tab_id, next);
-                    cx.notify();
-                }),
+                on_scrollbar_mouse_down: Some(on_scrollbar_mouse_down),
             },
         )
     }
 
-    fn render_editor_pane(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_editor_pane(
+        &self,
+        window: &Window,
+        md_scroll_handle: Option<&ScrollHandle>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let md_mode = self.current_markdown_mode();
         match md_mode {
             MarkdownViewMode::Source => self.render_code_pane(window, cx),
-            MarkdownViewMode::Preview => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .overflow_hidden()
-                .child(self.render_markdown_pane(window, cx))
-                .into_any_element(),
+            MarkdownViewMode::Preview => {
+                let fallback_handle;
+                let scroll_handle = match md_scroll_handle {
+                    Some(h) => h,
+                    None => {
+                        fallback_handle = ScrollHandle::new();
+                        &fallback_handle
+                    }
+                };
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(self.render_markdown_pane(window, scroll_handle, cx))
+                    .into_any_element()
+            }
             MarkdownViewMode::Split => {
                 let is_resizing = self.resizing_markdown_split;
                 let ratio = self.markdown_split_ratio.clamp(0.2, 0.8);
@@ -643,6 +637,14 @@ fn main() {{
                 };
                 let avail_w = (win_w - sidebar_w - right_term_w - 6.0).max(200.0);
                 let left_w = (avail_w * ratio).round();
+                let fallback_handle;
+                let scroll_handle = match md_scroll_handle {
+                    Some(h) => h,
+                    None => {
+                        fallback_handle = ScrollHandle::new();
+                        &fallback_handle
+                    }
+                };
 
                 div()
                     .flex_1()
@@ -678,7 +680,7 @@ fn main() {{
                             cx.notify();
                         }),
                     ))
-                    .child(self.render_markdown_pane(window, cx))
+                    .child(self.render_markdown_pane(window, scroll_handle, cx))
                     .into_any_element()
             }
         }
@@ -695,6 +697,13 @@ impl Render for EditorView {
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "Open Recent Project".into());
+
+        let active_md_scroll = self
+            .current_buffer()
+            .filter(|b| b.is_markdown())
+            .map(|b| b.id())
+            .filter(|_| self.current_markdown_mode() != MarkdownViewMode::Source)
+            .map(|tab_id| self.markdown_scroll_handle(tab_id));
 
         let theme = &self.theme;
         let active_file_path = self.current_buffer().and_then(|b| b.file_path());
@@ -856,11 +865,11 @@ impl Render for EditorView {
             },
         );
 
-        let path_display = BreadcrumbBar::format_path(
-            self.current_buffer().and_then(|b| b.file_path()),
-            self.sidebar.root_path.as_deref(),
-        );
-        let breadcrumb_bar = BreadcrumbBar::render(path_display, theme);
+        let breadcrumb_bar = self.current_buffer().map(|buf| {
+            let path_display =
+                BreadcrumbBar::format_path(buf.file_path(), self.sidebar.root_path.as_deref());
+            BreadcrumbBar::render(path_display, theme)
+        });
 
         let dock_pos = self.terminal_dock_position;
         let term_visible = self.show_terminal && !self.terminals.is_empty();
@@ -869,7 +878,7 @@ impl Render for EditorView {
         let editor_pane = if term_maximized {
             None
         } else {
-            Some(self.render_editor_pane(window, cx))
+            Some(self.render_editor_pane(window, active_md_scroll.as_ref(), cx))
         };
 
         let terminal_resizer = if term_visible && !term_maximized {
@@ -1304,7 +1313,7 @@ impl Render for EditorView {
                         .flex_col()
                         .overflow_hidden()
                         .child(tab_bar)
-                        .child(breadcrumb_bar)
+                        .children(breadcrumb_bar)
                         .children(editor_pane),
                 )
                 .children(terminal_resizer)
@@ -1318,7 +1327,7 @@ impl Render for EditorView {
                 .flex_col()
                 .overflow_hidden()
                 .child(tab_bar)
-                .child(breadcrumb_bar)
+                .children(breadcrumb_bar)
                 .children(editor_pane)
                 .children(terminal_resizer)
                 .children(bottom_terminal)

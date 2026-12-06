@@ -5,7 +5,7 @@ use crate::terminal::session::{SystemTerminal, resolve_available_shell};
 use crate::ui::confirm_modal::PendingClose;
 use crate::ui::editor_view::EditorView;
 use crate::ui::file_finder::FileFinder;
-use crate::ui::markdown_preview::{MarkdownPreview, MarkdownViewMode};
+use crate::ui::markdown_preview::MarkdownViewMode;
 use crate::ui::theme::{Theme, ThemeMode};
 use gpui::*;
 use std::ops::Range;
@@ -171,6 +171,13 @@ impl EditorView {
         }
     }
 
+    pub fn markdown_scroll_handle(&mut self, tab_id: usize) -> ScrollHandle {
+        self.markdown_scroll_handles
+            .entry(tab_id)
+            .or_default()
+            .clone()
+    }
+
     pub fn sync_markdown_preview_scroll(&mut self, window: Option<&Window>) {
         let Some(buf) = self.current_buffer() else {
             return;
@@ -179,22 +186,21 @@ impl EditorView {
             return;
         }
         let id = buf.id();
-        let rev = buf.revision();
         let total_lines = buf.len_lines().max(1);
         let vp_lines = self.editor_viewport_lines(window);
         let max_line_scroll = total_lines.saturating_sub(vp_lines).max(1);
         let ratio = (buf.scroll_top() as f32 / max_line_scroll as f32).clamp(0.0, 1.0);
-        let text = buf.full_text();
-        let mut cache = self.markdown_cache.borrow_mut();
-        let blocks = cache.get_or_parse(id, rev, &text);
-        let est_h = MarkdownPreview::estimate_content_height(blocks, self.settings.font_size);
-        let vp_h = self.markdown_viewport_height(window);
-        let max_px = (est_h - vp_h).max(0.0);
-        self.markdown_scroll_offsets.insert(id, ratio * max_px);
+        let handle = self.markdown_scroll_handle(id);
+        let max_px = f32::from(handle.max_offset().height).max(0.0);
+        if max_px > 0.0 {
+            handle.set_offset(point(px(0.0), px(-(ratio * max_px))));
+        }
     }
 
     pub fn markdown_viewport_height(&self, window: Option<&Window>) -> f32 {
-        if let Some(b) = self.code_layout.text_bounds {
+        if self.current_markdown_mode() != MarkdownViewMode::Preview
+            && let Some(b) = self.code_layout.text_bounds
+        {
             return f32::from(b.size.height).max(80.0);
         }
         if let Some(win) = window {
@@ -543,7 +549,7 @@ impl EditorView {
         if idx < self.tabs.len() {
             let removed = self.tabs.remove(idx);
             self.markdown_modes.remove(&removed.id());
-            self.markdown_scroll_offsets.remove(&removed.id());
+            self.markdown_scroll_handles.remove(&removed.id());
             if self.active_tab >= self.tabs.len() && !self.tabs.is_empty() {
                 self.active_tab = self.tabs.len() - 1;
             }

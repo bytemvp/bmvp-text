@@ -156,6 +156,11 @@ enum Container {
         lang: Option<String>,
         code: String,
     },
+    HtmlBlock(String),
+    FootnoteDefinition {
+        label: String,
+        blocks: Vec<MdBlock>,
+    },
     Table {
         alignments: Vec<MdAlign>,
         headers: Vec<Vec<MdInline>>,
@@ -169,7 +174,9 @@ enum Container {
 fn push_block(stack: &mut [Container], block: MdBlock) {
     for frame in stack.iter_mut().rev() {
         match frame {
-            Container::Root(blocks) | Container::BlockQuote(blocks) => {
+            Container::Root(blocks)
+            | Container::BlockQuote(blocks)
+            | Container::FootnoteDefinition { blocks, .. } => {
                 blocks.push(block);
                 return;
             }
@@ -222,8 +229,10 @@ fn heading_level_num(level: HeadingLevel) -> u8 {
 
 /// 将 GFM Markdown 文本解析为面向 GPUI 原生渲染的块级与行内 AST
 pub fn parse_markdown(source: &str) -> Vec<MdBlock> {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES;
     let parser = Parser::new_ext(source, options);
     let mut stack = vec![Container::Root(Vec::new())];
     let mut style = InlineStyleState::default();
@@ -244,6 +253,15 @@ pub fn parse_markdown(source: &str) -> Vec<MdBlock> {
                 }
                 Tag::BlockQuote(_) => {
                     stack.push(Container::BlockQuote(Vec::new()));
+                }
+                Tag::HtmlBlock => {
+                    stack.push(Container::HtmlBlock(String::new()));
+                }
+                Tag::FootnoteDefinition(label) => {
+                    stack.push(Container::FootnoteDefinition {
+                        label: label.to_string(),
+                        blocks: Vec::new(),
+                    });
                 }
                 Tag::CodeBlock(kind) => {
                     let lang = match kind {
@@ -326,6 +344,37 @@ pub fn parse_markdown(source: &str) -> Vec<MdBlock> {
                         push_block(&mut stack, MdBlock::BlockQuote { blocks });
                     }
                 }
+                TagEnd::HtmlBlock => {
+                    if let Some(Container::HtmlBlock(raw)) = stack.pop()
+                        && let Some(block) = html_block_to_md_block(&raw)
+                    {
+                        push_block(&mut stack, block);
+                    }
+                }
+                TagEnd::FootnoteDefinition => {
+                    if let Some(Container::FootnoteDefinition { label, mut blocks }) = stack.pop() {
+                        let prefix = MdInline {
+                            text: format!("[^{label}]: "),
+                            bold: true,
+                            italic: false,
+                            strikethrough: false,
+                            code: false,
+                            link: None,
+                            is_image: false,
+                        };
+                        if let Some(MdBlock::Paragraph { inlines }) = blocks.first_mut() {
+                            inlines.insert(0, prefix);
+                        } else {
+                            blocks.insert(
+                                0,
+                                MdBlock::Paragraph {
+                                    inlines: vec![prefix],
+                                },
+                            );
+                        }
+                        push_block(&mut stack, MdBlock::BlockQuote { blocks });
+                    }
+                }
                 TagEnd::CodeBlock => {
                     if let Some(Container::CodeBlock { lang, mut code }) = stack.pop() {
                         if code.ends_with('\n') {
@@ -362,12 +411,9 @@ pub fn parse_markdown(source: &str) -> Vec<MdBlock> {
                     }) = stack.pop()
                     {
                         if !pending_inlines.is_empty() {
-                            blocks.insert(
-                                0,
-                                MdBlock::Paragraph {
-                                    inlines: pending_inlines,
-                                },
-                            );
+                            blocks.push(MdBlock::Paragraph {
+                                inlines: pending_inlines,
+                            });
                         }
                         if let Some(Container::List { items, .. }) = stack.last_mut() {
                             items.push(MdListItem { checked, blocks });
@@ -453,7 +499,7 @@ pub fn parse_markdown(source: &str) -> Vec<MdBlock> {
                             italic: false,
                             strikethrough: false,
                             code: false,
-                            link: None,
+                            link: style.link_stack.last().cloned(),
                             is_image: true,
                         });
                     }
@@ -499,12 +545,40 @@ pub fn parse_markdown(source: &str) -> Vec<MdBlock> {
                     }
                 }
             }
-            Event::Html(html) | Event::InlineHtml(html) => {
-                if let Some(inlines) = current_inlines_mut(&mut stack) {
-                    style.push_text(inlines, html.trim(), false);
+            Event::Html(html) => {
+                if let Some(Container::HtmlBlock(buf)) = stack.last_mut() {
+                    buf.push_str(&html);
+                } else if let Some(inlines) = current_inlines_mut(&mut stack) {
+                    push_inline_html(&mut style, inlines, &html);
+                } else if let Some(block) = html_block_to_md_block(&html) {
+                    push_block(&mut stack, block);
                 }
             }
-            _ => {}
+            Event::InlineHtml(html) => {
+                if let Some(inlines) = current_inlines_mut(&mut stack) {
+                    push_inline_html(&mut style, inlines, &html);
+                }
+            }
+            Event::FootnoteReference(label) => {
+                if let Some(inlines) = current_inlines_mut(&mut stack) {
+                    let ref_text = format!("[^{label}]");
+                    style.push_text(inlines, &ref_text, true);
+                }
+            }
+            Event::InlineMath(math) => {
+                if let Some(inlines) = current_inlines_mut(&mut stack) {
+                    style.push_text(inlines, &math, true);
+                }
+            }
+            Event::DisplayMath(math) => {
+                push_block(
+                    &mut stack,
+                    MdBlock::CodeBlock {
+                        lang: Some("math".to_string()),
+                        code: math.to_string(),
+                    },
+                );
+            }
         }
     }
 
@@ -512,6 +586,221 @@ pub fn parse_markdown(source: &str) -> Vec<MdBlock> {
         Some(Container::Root(blocks)) => blocks,
         _ => Vec::new(),
     }
+}
+
+fn push_inline_html(style: &mut InlineStyleState, inlines: &mut Vec<MdInline>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (trimmed.starts_with("<!--") && trimmed.ends_with("-->")) {
+        return;
+    }
+
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        let lower = trimmed.to_ascii_lowercase();
+        let tag_name = parse_html_tag_name(&lower);
+        match tag_name.as_str() {
+            "br" | "br/" => {
+                style.push_text(inlines, "\n", false);
+                return;
+            }
+            "b" | "strong" if !lower.starts_with("</") => {
+                style.bold += 1;
+                return;
+            }
+            "b" | "strong" if lower.starts_with("</") => {
+                style.bold = style.bold.saturating_sub(1);
+                return;
+            }
+            "i" | "em" if !lower.starts_with("</") => {
+                style.italic += 1;
+                return;
+            }
+            "i" | "em" if lower.starts_with("</") => {
+                style.italic = style.italic.saturating_sub(1);
+                return;
+            }
+            "s" | "del" if !lower.starts_with("</") => {
+                style.strikethrough += 1;
+                return;
+            }
+            "s" | "del" if lower.starts_with("</") => {
+                style.strikethrough = style.strikethrough.saturating_sub(1);
+                return;
+            }
+            "img" if !lower.starts_with("</") => {
+                let alt = extract_html_attr(trimmed, "alt").unwrap_or_default();
+                let label = if alt.is_empty() {
+                    "Image".to_string()
+                } else {
+                    decode_html_entities(&alt)
+                };
+                inlines.push(MdInline {
+                    text: label,
+                    bold: false,
+                    italic: false,
+                    strikethrough: false,
+                    code: false,
+                    link: style.link_stack.last().cloned(),
+                    is_image: true,
+                });
+                return;
+            }
+            _ => {
+                // 跳过纯包裹标签（如 <sub>、<span>、<kbd>、<a> 等），让内部文本自然渲染
+                return;
+            }
+        }
+    }
+
+    style.push_text(inlines, &decode_html_entities(trimmed), false);
+}
+
+fn html_block_to_md_block(raw: &str) -> Option<MdBlock> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || (trimmed.starts_with("<!--") && trimmed.ends_with("-->")) {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "<hr>" | "<hr/>" | "<hr />") {
+        return Some(MdBlock::HorizontalRule);
+    }
+
+    let visible = extract_html_visible_text(trimmed);
+    if !visible.is_empty() {
+        return Some(MdBlock::Paragraph {
+            inlines: vec![MdInline {
+                text: visible,
+                bold: false,
+                italic: false,
+                strikethrough: false,
+                code: false,
+                link: None,
+                is_image: false,
+            }],
+        });
+    }
+
+    Some(MdBlock::CodeBlock {
+        lang: Some("html".to_string()),
+        code: trimmed.to_string(),
+    })
+}
+
+fn parse_html_tag_name(tag_lower: &str) -> String {
+    let inner = tag_lower
+        .trim_start_matches('<')
+        .trim_start_matches('/')
+        .trim();
+    inner
+        .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle_eq = format!("{attr_name}=");
+    let pos = lower.find(&needle_eq)?;
+    let rest = tag[pos + needle_eq.len()..].trim_start();
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let after_open = &rest[quote.len_utf8()..];
+        let end = after_open.find(quote)?;
+        Some(after_open[..end].to_string())
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .unwrap_or(rest.len());
+        Some(rest[..end].to_string())
+    }
+}
+
+fn extract_html_visible_text(html: &str) -> String {
+    let mut cleaned = String::with_capacity(html.len());
+    let mut rest = html;
+    // 先移除 <!-- ... --> 注释
+    while let Some(start) = rest.find("<!--") {
+        cleaned.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            rest = &after[end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+
+    let mut out = String::new();
+    let mut chars = cleaned.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '<' {
+            let mut end_idx = None;
+            for (j, c) in chars.by_ref() {
+                if c == '>' {
+                    end_idx = Some(j);
+                    break;
+                }
+            }
+            if let Some(end) = end_idx {
+                let raw_tag = &cleaned[idx..=end];
+                let lower = raw_tag.to_ascii_lowercase();
+                let name = parse_html_tag_name(&lower);
+                if name == "img" && !lower.starts_with("</") {
+                    if let Some(alt) = extract_html_attr(raw_tag, "alt") {
+                        let alt = alt.trim();
+                        if !alt.is_empty() {
+                            out.push('[');
+                            out.push_str(alt);
+                            out.push(']');
+                        }
+                    }
+                } else if (matches!(name.as_str(), "br" | "br/")
+                    || (lower.starts_with("</")
+                        && matches!(
+                            name.as_str(),
+                            "p" | "div"
+                                | "h1"
+                                | "h2"
+                                | "h3"
+                                | "h4"
+                                | "h5"
+                                | "h6"
+                                | "li"
+                                | "tr"
+                                | "summary"
+                        )))
+                    && !out.ends_with('\n')
+                    && !out.is_empty()
+                {
+                    out.push('\n');
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+
+    let decoded = decode_html_entities(&out);
+    let mut normalized_lines = Vec::new();
+    for line in decoded.lines() {
+        let t = line.trim();
+        if !t.is_empty() {
+            normalized_lines.push(t);
+        }
+    }
+    normalized_lines.join("\n")
+}
+
+fn decode_html_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
 }
 
 #[cfg(test)]
@@ -578,5 +867,107 @@ fn main() {}
         assert_eq!(b1, b2);
         let b3 = cache.get_or_parse(1, 1, "# Updated\n\nBody").to_vec();
         assert_eq!(b3.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_standalone_html_blocks_and_inline_html() {
+        let md = r#"<!-- comment only -->
+<div align="center">
+  <h1>BMVP Text</h1>
+  <p>Ultra-lightweight &amp; fast editor<br/>Second line</p>
+</div>
+
+<hr/>
+
+<details>
+  <summary>More details</summary>
+  <p>Hidden inside details</p>
+</details>
+
+Paragraph with <b>bold</b>, <i>italic</i>, <kbd>Ctrl+S</kbd> and line1<br>line2.
+"#;
+        let blocks = parse_markdown(md);
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Paragraph { inlines }
+            if inlines.iter().any(|i| i.text.contains("BMVP Text") && i.text.contains("Ultra-lightweight & fast editor"))
+        )));
+        assert!(blocks.contains(&MdBlock::HorizontalRule));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Paragraph { inlines }
+            if inlines.iter().any(|i| i.text.contains("More details") && i.text.contains("Hidden inside details"))
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::Paragraph { inlines }
+            if inlines.iter().any(|i| i.bold && i.text == "bold")
+                && inlines.iter().any(|i| i.italic && i.text == "italic")
+                && inlines.iter().any(|i| i.text.contains("Ctrl+S"))
+                && inlines.iter().any(|i| i.text.contains('\n'))
+        )));
+    }
+
+    #[test]
+    fn test_parse_list_item_preserves_order_and_image_link_and_footnotes() {
+        let md = r#"- Parent item
+
+  - Nested child
+
+  Trailing note after child
+
+[![badge](./badge.png)](https://example.com)
+
+Text with footnote[^1].
+
+[^1]: Footnote body text.
+"#;
+        let blocks = parse_markdown(md);
+        let MdBlock::List { items, .. } = &blocks[0] else {
+            panic!("expected list block");
+        };
+        assert_eq!(items[0].blocks.len(), 3);
+        assert!(matches!(&items[0].blocks[0], MdBlock::Paragraph { .. }));
+        assert!(matches!(&items[0].blocks[1], MdBlock::List { .. }));
+        assert!(matches!(
+            &items[0].blocks[2],
+            MdBlock::Paragraph { inlines }
+            if inlines.iter().any(|i| i.text.contains("Trailing note"))
+        ));
+
+        let MdBlock::Paragraph { inlines } = &blocks[1] else {
+            panic!("expected linked image paragraph");
+        };
+        assert!(inlines.iter().any(|i| {
+            i.is_image && i.text == "badge" && i.link.as_deref() == Some("https://example.com")
+        }));
+
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MdBlock::BlockQuote { blocks }
+            if blocks.iter().any(|inner| matches!(
+                inner,
+                MdBlock::Paragraph { inlines }
+                if inlines.iter().any(|i| i.text.contains("[^1]"))
+                    && inlines.iter().any(|i| i.text.contains("Footnote body text"))
+            ))
+        )));
+    }
+
+    #[test]
+    fn test_parse_long_readme_keeps_head_and_tail_sections() {
+        let readme = include_str!("../../README.md");
+        let blocks = parse_markdown(readme);
+        assert!(!blocks.is_empty());
+        let first_text = format!("{:?}", blocks.first());
+        let last_text = format!("{:?}", blocks.last());
+        assert!(
+            first_text.contains("BMVP Text") || blocks.len() > 10,
+            "first block should preserve document start"
+        );
+        assert!(
+            !last_text.is_empty() && blocks.len() >= 15,
+            "all blocks through the end of README.md must be parsed"
+        );
     }
 }

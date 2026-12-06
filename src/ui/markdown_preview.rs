@@ -1,10 +1,11 @@
 use crate::core::markdown::{MdAlign, MdBlock, MdInline};
 use crate::core::syntax::{highlight_line, token_color};
-use crate::ui::UiAction1;
 use crate::ui::icons::{self, IconName};
 use crate::ui::scrollbar;
 use crate::ui::theme::Theme;
+use crate::ui::{UiAction1, UiMouseAction};
 use gpui::*;
+use std::ops::Range;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -27,7 +28,14 @@ impl MarkdownViewMode {
 
 pub struct MarkdownPreviewCallbacks {
     pub on_open_link: UiAction1<String>,
-    pub on_scroll_wheel: UiAction1<f32>,
+    pub on_scrollbar_mouse_down: Option<UiMouseAction>,
+}
+
+pub struct MarkdownRenderOptions<'a> {
+    pub tab_id: usize,
+    pub fallback_viewport_height: f32,
+    pub mono_font: &'a str,
+    pub base_font_size: f32,
 }
 
 pub struct MarkdownPreview;
@@ -104,47 +112,22 @@ impl MarkdownPreview {
         inlines: &[MdInline],
         text_size: Pixels,
         default_color: Hsla,
-        mono_font: &str,
         theme: &Theme,
         on_open_link: &UiAction1<String>,
+        id_counter: &mut usize,
     ) -> AnyElement {
         if inlines.is_empty() {
             return div().h(px(8.0)).into_any_element();
         }
 
-        // 简单纯文本段直接使用单容器自动软换行，避免拆分破坏 CJK 与长文本流畅度
-        let is_plain_single = inlines.len() == 1
-            && !inlines[0].code
-            && inlines[0].link.is_none()
-            && !inlines[0].is_image;
-        if is_plain_single {
-            let item = &inlines[0];
-            let mut el = div()
-                .w_full()
-                .text_size(text_size)
-                .line_height(relative(1.65))
-                .text_color(default_color)
-                .child(item.text.clone());
-            if item.bold {
-                el = el.font_weight(FontWeight::BOLD);
-            }
-            if item.italic {
-                el = el.italic();
-            }
-            if item.strikethrough {
-                el = el.line_through();
-            }
-            return el.into_any_element();
-        }
-
-        let mut parts: Vec<AnyElement> = Vec::new();
-        for inline in inlines {
-            if inline.is_image {
-                parts.push(
-                    div()
+        if inlines.iter().all(|i| i.is_image) {
+            let badges: Vec<AnyElement> = inlines
+                .iter()
+                .map(|inline| {
+                    let mut badge = div()
+                        .max_w_full()
                         .px_2()
                         .py_0p5()
-                        .mx_0p5()
                         .rounded_sm()
                         .bg(theme.bg_elevated)
                         .border_1()
@@ -153,101 +136,131 @@ impl MarkdownPreview {
                         .items_center()
                         .gap_1()
                         .text_xs()
-                        .text_color(theme.text_secondary)
+                        .text_color(if inline.link.is_some() {
+                            theme.accent
+                        } else {
+                            theme.text_secondary
+                        })
                         .child(icons::render_icon(
                             IconName::FileImage,
                             px(12.0),
                             theme.syntax.string,
                         ))
-                        .child(inline.text.clone())
-                        .into_any_element(),
-                );
+                        .child(inline.text.clone());
+                    if let Some(ref url) = inline.link {
+                        let url_clone = url.clone();
+                        let cb = Rc::clone(on_open_link);
+                        badge = badge
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.85))
+                            .on_mouse_down(MouseButton::Left, move |_, win, cx| {
+                                cx.stop_propagation();
+                                cb(url_clone.clone(), win, cx);
+                            });
+                    }
+                    badge.into_any_element()
+                })
+                .collect();
+            return div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .children(badges)
+                .into_any_element();
+        }
+
+        let mut full_text = String::new();
+        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let mut link_ranges: Vec<Range<usize>> = Vec::new();
+        let mut link_urls: Vec<String> = Vec::new();
+
+        for inline in inlines {
+            let start = full_text.len();
+            if inline.is_image {
+                full_text.push('[');
+                full_text.push_str(&inline.text);
+                full_text.push(']');
+            } else {
+                full_text.push_str(&inline.text);
+            }
+            let end = full_text.len();
+            if end <= start {
                 continue;
             }
 
-            if inline.code {
-                let mut code_pill = div()
-                    .px_1p5()
-                    .py(px(1.0))
-                    .mx(px(1.5))
-                    .rounded_xs()
-                    .bg(theme.bg_inline_code)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .font_family(mono_font.to_string())
-                    .text_size(text_size * 0.9)
-                    .text_color(if inline.link.is_some() {
-                        theme.accent
-                    } else {
-                        theme.text_primary
-                    })
-                    .child(inline.text.clone());
-                if inline.strikethrough {
-                    code_pill = code_pill.line_through();
-                }
-                if let Some(ref url) = inline.link {
-                    let url_clone = url.clone();
-                    let cb = Rc::clone(on_open_link);
-                    code_pill = code_pill.cursor_pointer().underline().on_mouse_down(
-                        MouseButton::Left,
-                        move |_, win, cx| {
-                            cx.stop_propagation();
-                            cb(url_clone.clone(), win, cx);
-                        },
-                    );
-                }
-                parts.push(code_pill.into_any_element());
-                continue;
+            let style = HighlightStyle {
+                color: if inline.link.is_some() {
+                    Some(theme.accent)
+                } else if inline.is_image {
+                    Some(theme.syntax.string)
+                } else {
+                    None
+                },
+                font_weight: inline.bold.then_some(FontWeight::BOLD),
+                font_style: inline.italic.then_some(FontStyle::Italic),
+                background_color: if inline.code {
+                    Some(theme.bg_inline_code)
+                } else if inline.is_image {
+                    Some(theme.bg_elevated)
+                } else {
+                    None
+                },
+                underline: inline.link.as_ref().map(|_| UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(theme.accent),
+                    wavy: false,
+                }),
+                strikethrough: inline.strikethrough.then_some(StrikethroughStyle {
+                    thickness: px(1.0),
+                    color: None,
+                }),
+                fade_out: None,
+            };
+            if style != HighlightStyle::default() {
+                highlights.push((start..end, style));
             }
-
-            // 将带空格文本拆成可换行片段，同时保留空格
-            let chunks = split_wrappable_chunks(&inline.text);
-            for chunk in chunks {
-                if chunk == "\n" {
-                    parts.push(div().w_full().h(px(2.0)).into_any_element());
-                    continue;
-                }
-                let mut span = div()
-                    .text_size(text_size)
-                    .line_height(relative(1.65))
-                    .text_color(if inline.link.is_some() {
-                        theme.accent
-                    } else {
-                        default_color
-                    })
-                    .child(chunk);
-                if inline.bold {
-                    span = span.font_weight(FontWeight::BOLD);
-                }
-                if inline.italic {
-                    span = span.italic();
-                }
-                if inline.strikethrough {
-                    span = span.line_through();
-                }
-                if let Some(ref url) = inline.link {
-                    let url_clone = url.clone();
-                    let cb = Rc::clone(on_open_link);
-                    span = span
-                        .underline()
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.82))
-                        .on_mouse_down(MouseButton::Left, move |_, win, cx| {
-                            cx.stop_propagation();
-                            cb(url_clone.clone(), win, cx);
-                        });
-                }
-                parts.push(span.into_any_element());
+            if let Some(ref url) = inline.link {
+                link_ranges.push(start..end);
+                link_urls.push(url.clone());
             }
         }
 
-        div()
+        if full_text.is_empty() {
+            return div().h(px(8.0)).into_any_element();
+        }
+
+        let styled = if highlights.is_empty() {
+            StyledText::new(full_text)
+        } else {
+            StyledText::new(full_text).with_highlights(highlights)
+        };
+
+        let container = div()
             .w_full()
-            .flex()
-            .flex_wrap()
-            .items_baseline()
-            .children(parts)
-            .into_any_element()
+            .min_w_0()
+            .text_size(text_size)
+            .line_height(relative(1.65))
+            .text_color(default_color);
+
+        if link_ranges.is_empty() {
+            container.child(styled).into_any_element()
+        } else {
+            let elem_id = *id_counter;
+            *id_counter += 1;
+            let cb = Rc::clone(on_open_link);
+            let interactive = InteractiveText::new(("md-text", elem_id), styled).on_click(
+                link_ranges,
+                move |idx, win, cx| {
+                    if let Some(url) = link_urls.get(idx) {
+                        cb(url.clone(), win, cx);
+                    }
+                },
+            );
+            container.child(interactive).into_any_element()
+        }
     }
 
     fn render_block(
@@ -256,6 +269,7 @@ impl MarkdownPreview {
         mono_font: &str,
         theme: &Theme,
         on_open_link: &UiAction1<String>,
+        id_counter: &mut usize,
     ) -> AnyElement {
         match block {
             MdBlock::Heading { level, inlines } => {
@@ -268,6 +282,7 @@ impl MarkdownPreview {
                 };
                 let mut h_div = div()
                     .w_full()
+                    .min_w_0()
                     .mt(px(mt))
                     .pb(px(pb))
                     .font_weight(FontWeight::BOLD)
@@ -275,9 +290,9 @@ impl MarkdownPreview {
                         inlines,
                         px(size_px),
                         theme.text_primary,
-                        mono_font,
                         theme,
                         on_open_link,
+                        id_counter,
                     ));
                 if show_divider {
                     h_div = h_div.border_b_1().border_color(theme.border_subtle);
@@ -288,40 +303,43 @@ impl MarkdownPreview {
                 inlines,
                 px(base_font_size),
                 theme.text_primary,
-                mono_font,
                 theme,
                 on_open_link,
+                id_counter,
             ),
             MdBlock::CodeBlock { lang, code } => {
                 let syntax_lang = Self::map_code_lang(lang.as_deref());
-                let code_lines: Vec<AnyElement> = code
-                    .lines()
-                    .map(|line| {
-                        let tokens = highlight_line(line, syntax_lang);
-                        let tok_els: Vec<AnyElement> = tokens
-                            .into_iter()
-                            .map(|tok| {
-                                div()
-                                    .text_color(token_color(tok.token_type, theme))
-                                    .child(tok.text)
-                                    .into_any_element()
-                            })
-                            .collect();
-                        let mut row = div()
-                            .min_h(px((base_font_size * 1.45).max(18.0)))
-                            .flex()
-                            .items_center()
-                            .whitespace_nowrap()
-                            .font_family(mono_font.to_string())
-                            .text_size(px((base_font_size - 1.0).max(11.5)));
-                        if tok_els.is_empty() {
-                            row = row.child(" ");
-                        } else {
-                            row = row.children(tok_els);
+                let mut full_code = String::new();
+                let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+                let raw_lines: Vec<&str> = code.split('\n').collect();
+                for (line_idx, raw_line) in raw_lines.iter().enumerate() {
+                    if line_idx > 0 {
+                        full_code.push('\n');
+                    }
+                    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                    let tokens = highlight_line(line, syntax_lang);
+                    if tokens.is_empty() {
+                        full_code.push_str(line);
+                    } else {
+                        for tok in tokens {
+                            let start = full_code.len();
+                            full_code.push_str(&tok.text);
+                            let end = full_code.len();
+                            if end > start {
+                                highlights.push((
+                                    start..end,
+                                    HighlightStyle {
+                                        color: Some(token_color(tok.token_type, theme)),
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
                         }
-                        row.into_any_element()
-                    })
-                    .collect();
+                    }
+                }
+                if full_code.is_empty() {
+                    full_code.push(' ');
+                }
 
                 let header = lang.as_ref().map(|l| {
                     div()
@@ -339,8 +357,15 @@ impl MarkdownPreview {
                         .child(l.clone())
                 });
 
+                let styled_code = if highlights.is_empty() {
+                    StyledText::new(full_code)
+                } else {
+                    StyledText::new(full_code).with_highlights(highlights)
+                };
+
                 div()
                     .w_full()
+                    .min_w_0()
                     .rounded_md()
                     .bg(theme.bg_code_block)
                     .border_1()
@@ -350,25 +375,33 @@ impl MarkdownPreview {
                     .child(
                         div()
                             .w_full()
+                            .min_w_0()
                             .p_3()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .children(if code_lines.is_empty() {
-                                vec![div().h(px(18.0)).into_any_element()]
-                            } else {
-                                code_lines
-                            }),
+                            .font_family(mono_font.to_string())
+                            .text_size(px((base_font_size - 1.0).max(11.5)))
+                            .line_height(relative(1.45))
+                            .text_color(theme.text_primary)
+                            .child(styled_code),
                     )
                     .into_any_element()
             }
             MdBlock::BlockQuote { blocks } => {
                 let inner: Vec<AnyElement> = blocks
                     .iter()
-                    .map(|b| Self::render_block(b, base_font_size, mono_font, theme, on_open_link))
+                    .map(|b| {
+                        Self::render_block(
+                            b,
+                            base_font_size,
+                            mono_font,
+                            theme,
+                            on_open_link,
+                            id_counter,
+                        )
+                    })
                     .collect();
                 div()
                     .w_full()
+                    .min_w_0()
                     .pl_3p5()
                     .pr_3()
                     .py_2()
@@ -426,13 +459,21 @@ impl MarkdownPreview {
                         .blocks
                         .iter()
                         .map(|b| {
-                            Self::render_block(b, base_font_size, mono_font, theme, on_open_link)
+                            Self::render_block(
+                                b,
+                                base_font_size,
+                                mono_font,
+                                theme,
+                                on_open_link,
+                                id_counter,
+                            )
                         })
                         .collect();
 
                     rows.push(
                         div()
                             .w_full()
+                            .min_w_0()
                             .flex()
                             .items_start()
                             .gap_2()
@@ -452,6 +493,7 @@ impl MarkdownPreview {
 
                 div()
                     .w_full()
+                    .min_w_0()
                     .pl_2()
                     .flex()
                     .flex_col()
@@ -469,7 +511,7 @@ impl MarkdownPreview {
                     .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
                     .max(1);
 
-                let render_row = |cells: &[Vec<MdInline>], is_header: bool, row_idx: usize| {
+                let mut render_row = |cells: &[Vec<MdInline>], is_header: bool, row_idx: usize| {
                     let mut cell_divs = Vec::with_capacity(col_count);
                     for col_idx in 0..col_count {
                         let align = alignments.get(col_idx).copied().unwrap_or(MdAlign::None);
@@ -482,9 +524,9 @@ impl MarkdownPreview {
                             .flex()
                             .items_center();
                         cell_div = match align {
-                            MdAlign::Center => cell_div.justify_center(),
-                            MdAlign::Right => cell_div.justify_end(),
-                            _ => cell_div.justify_start(),
+                            MdAlign::Center => cell_div.justify_center().text_center(),
+                            MdAlign::Right => cell_div.justify_end().text_right(),
+                            _ => cell_div.justify_start().text_left(),
                         };
                         if col_idx + 1 < col_count {
                             cell_div = cell_div.border_r_1().border_color(theme.border_subtle);
@@ -498,9 +540,9 @@ impl MarkdownPreview {
                                     cell_inlines,
                                     px((base_font_size * 0.92).max(12.0)),
                                     theme.text_primary,
-                                    mono_font,
                                     theme,
                                     on_open_link,
+                                    id_counter,
                                 ))
                                 .into_any_element(),
                         );
@@ -530,6 +572,7 @@ impl MarkdownPreview {
 
                 div()
                     .w_full()
+                    .min_w_0()
                     .rounded_md()
                     .border_1()
                     .border_color(theme.border_subtle)
@@ -550,22 +593,26 @@ impl MarkdownPreview {
 
     pub fn render(
         blocks: &[MdBlock],
-        scroll_offset: f32,
-        viewport_height: f32,
-        mono_font: &str,
-        base_font_size: f32,
+        scroll_handle: &ScrollHandle,
+        options: MarkdownRenderOptions<'_>,
         theme: &Theme,
         callbacks: MarkdownPreviewCallbacks,
     ) -> AnyElement {
         let on_open_link = callbacks.on_open_link;
-        let on_scroll_wheel = callbacks.on_scroll_wheel;
-        let est_height = Self::estimate_content_height(blocks, base_font_size);
-        let max_scroll = (est_height - viewport_height).max(0.0);
-        let clamped_scroll = scroll_offset.clamp(0.0, max_scroll);
+        let mut id_counter = 0usize;
 
         let rendered_blocks: Vec<AnyElement> = blocks
             .iter()
-            .map(|b| Self::render_block(b, base_font_size, mono_font, theme, &on_open_link))
+            .map(|b| {
+                Self::render_block(
+                    b,
+                    options.base_font_size,
+                    options.mono_font,
+                    theme,
+                    &on_open_link,
+                    &mut id_counter,
+                )
+            })
             .collect();
 
         let body = if rendered_blocks.is_empty() {
@@ -580,76 +627,60 @@ impl MarkdownPreview {
             rendered_blocks
         };
 
+        let real_vp_h = f32::from(scroll_handle.bounds().size.height);
+        let real_max_y = f32::from(scroll_handle.max_offset().height).max(0.0);
+        let (vp_h, total_h, scroll_y) = if real_vp_h > 1.0 {
+            let y = (-f32::from(scroll_handle.offset().y)).clamp(0.0, real_max_y);
+            (real_vp_h, real_vp_h + real_max_y, y)
+        } else {
+            (
+                options.fallback_viewport_height.max(40.0),
+                Self::estimate_content_height(blocks, options.base_font_size),
+                0.0,
+            )
+        };
+
         let sb = scrollbar::render_vertical_scrollbar(
-            est_height.ceil() as usize,
-            viewport_height.max(40.0).ceil() as usize,
-            clamped_scroll.round() as usize,
-            viewport_height,
+            total_h.ceil() as usize,
+            vp_h.max(40.0).ceil() as usize,
+            scroll_y.round() as usize,
+            vp_h,
             theme,
-            None,
+            callbacks.on_scrollbar_mouse_down,
         );
 
         div()
             .flex_1()
-            .h_full()
+            .min_h_0()
             .min_w_0()
+            .h_full()
             .bg(theme.bg_editor)
             .flex()
             .flex_row()
             .overflow_hidden()
-            .on_scroll_wheel(move |event: &ScrollWheelEvent, win, cx| {
-                let delta_px = match event.delta {
-                    ScrollDelta::Pixels(p) => -f32::from(p.y),
-                    ScrollDelta::Lines(l) => -l.y * 36.0,
-                };
-                if delta_px.abs() > 0.1 {
-                    on_scroll_wheel(delta_px, win, cx);
-                }
-                cx.stop_propagation();
-            })
             .child(
-                div().flex_1().min_w_0().h_full().overflow_hidden().child(
-                    div()
-                        .w_full()
-                        .mt(px(-clamped_scroll))
-                        .px_6()
-                        .py_5()
-                        .flex()
-                        .justify_center()
-                        .child(
+                div()
+                    .id(("md-preview-scroll", options.tab_id))
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll_handle)
+                    .child(
+                        div().w_full().px_6().py_5().flex().justify_center().child(
                             div()
                                 .w_full()
                                 .max_w(px(860.0))
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_3()
                                 .children(body),
                         ),
-                ),
+                    ),
             )
             .children(sb)
             .into_any_element()
     }
-}
-
-fn split_wrappable_chunks(text: &str) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    for ch in text.chars() {
-        if ch == '\n' {
-            if !current.is_empty() {
-                chunks.push(std::mem::take(&mut current));
-            }
-            chunks.push("\n".to_string());
-        } else if ch == ' ' {
-            current.push(ch);
-            chunks.push(std::mem::take(&mut current));
-        } else {
-            current.push(ch);
-        }
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    chunks
 }

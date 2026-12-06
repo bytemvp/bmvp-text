@@ -59,6 +59,7 @@ pub fn render_vertical_scrollbar(
     let mut track = div()
         .w(px(10.0))
         .h_full()
+        .flex_shrink_0()
         .py_0p5()
         .flex()
         .flex_col()
